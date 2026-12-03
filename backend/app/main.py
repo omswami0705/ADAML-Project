@@ -10,10 +10,12 @@ from starlette.concurrency import run_in_threadpool
 from .api.ml import router as ml_router
 from .api.datasets import router as dataset_router
 from .api.dspm import router as dspm_router
+from .api.dspm_models import router as dspm_models_router
 from .api.status import router as status_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
 from .dataset_engine.storage import DatasetError
+from .dspm.model_jobs import ModelJobs
 from .ml_engine.config import Limits
 from .ml_engine.jobs import RunManager
 
@@ -24,6 +26,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.ml = RunManager(config.workspace_path)
+        app.state.dspm_jobs = ModelJobs(app.state.dspm_root)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             app.state.datasets = DatasetEngine(
                 config.workspace_path, client, Limits(max_file_mb=config.dataset_max_file_mb),
@@ -32,6 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 yield
             finally:
+                await app.state.dspm_jobs.close()
                 await app.state.datasets.close()
                 await run_in_threadpool(app.state.ml.close)
 
@@ -41,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(ml_router)
     app.include_router(dataset_router)
     app.include_router(dspm_router)
+    app.include_router(dspm_models_router)
 
     @app.exception_handler(DatasetError)
     async def dataset_error(_request: Request, error: DatasetError):

@@ -33,12 +33,13 @@ def read_events(path: Path, offset: int):
 
 
 @router.websocket("/ws")
-async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_run_id: UUID | None = None) -> None:
+async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_run_id: UUID | None = None,
+                        dspm_run_id: UUID | None = None) -> None:
     # Chromium sends file:// from the packaged Electron renderer.
     if socket.headers.get("origin") not in (None, "null", "file://"):
         await socket.close(code=1008)
         return
-    if (run_id is not None or dataset_run_id is not None) and (
+    if (run_id is not None or dataset_run_id is not None or dspm_run_id is not None) and (
         socket.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
         socket.headers.get("origin") == "null"
     ):
@@ -47,6 +48,9 @@ async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_r
 
     await socket.accept()
     await socket.send_json({"type": "connection_status", "status": "connected"})
+    if dspm_run_id is not None:
+        await stream_dspm(socket, dspm_run_id)
+        return
     if dataset_run_id is not None:
         await stream_dataset(socket, dataset_run_id)
         return
@@ -113,4 +117,32 @@ async def stream_dataset(socket: WebSocket, run_id: UUID):
             except TimeoutError:
                 pass
     except (WebSocketDisconnect, EngineError):
+        return
+
+
+async def stream_dspm(socket: WebSocket, run_id: UUID):
+    offset = 0
+    try:
+        directory = run_directory(socket.app.state.dspm_root.parent, run_id)
+        while True:
+            state = await run_in_threadpool(socket.app.state.dspm_jobs.status, run_id)
+            events, offset = await run_in_threadpool(read_events, directory / "events.jsonl", offset)
+            for event in events:
+                if event["operation"].startswith("dspm."):
+                    await socket.send_json({"type": event["operation"], "run_id": str(run_id),
+                                            "timestamp": event["timestamp"], **(event["tool_result"] or {})})
+            if len(events) == 100:
+                continue
+            if not state or state["status"] not in {"running", "cancelling"}:
+                await socket.send_json({"type": "dspm.status", "run_id": str(run_id),
+                                        "status": state["status"] if state else "complete" if offset else "unknown"})
+                await socket.close()
+                return
+            try:
+                message = await asyncio.wait_for(socket.receive(), timeout=0.25)
+                if message["type"] == "websocket.disconnect":
+                    return
+            except TimeoutError:
+                pass
+    except (WebSocketDisconnect, EngineError, ValueError):
         return

@@ -12,8 +12,10 @@ from .features import validate_vector
 SPLITS = ("train", "validation", "test")
 
 
-def separated(rows, seed=42):
-    reviewed = [row for row in rows if row["label_source"] == "human" and row["review_status"] == "reviewed"]
+def separated(rows, seed=42, accepted_sources=None):
+    sources = {"human"} if accepted_sources is None else accepted_sources
+    statuses = {"human": "reviewed", "provisional": "provisional", "weak": "weak"}
+    reviewed = [row for row in rows if row["label_source"] in sources and row["review_status"] == statuses[row["label_source"]]]
     groups = {row["problem_family_id"] for row in reviewed}
     manifest = {"status": "incomplete", "seed": seed, "group": "problem_family_id", "target_proportions": [0.7, 0.15, 0.15],
                 "reviewed_rows": len(reviewed), "reviewed_families": len(groups), "reason": "At least 15 reviewed pairs across 5 families are required."}

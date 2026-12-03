@@ -70,3 +70,16 @@ Invoke-Item .\workspace\dspm\reports\DSPM_Data_Preparation_Report.html
 ```
 
 The preparation command writes label worksheets under `workspace/dspm/annotations`. See the [dataset guide](docs/DSPM_TRAINING_DATASET.md), [review rubric](docs/DSPM_LABELING_GUIDELINES.md), and [faculty demo](docs/DSPM_FACULTY_DEMONSTRATION.md).
+
+## Train and inspect DSPM models
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.app.dspm.model_cli readiness
+.\.venv\Scripts\python.exe -m backend.app.dspm.model_cli train --optimize
+# Explicit experiment when independent annotations are unavailable:
+.\.venv\Scripts\python.exe -m backend.app.dspm.model_cli train --mode rule-proxy --optimize --trials 8
+.\.venv\Scripts\python.exe -m backend.app.dspm.model_cli demo --model-id <model-uuid> --allow-experimental
+Invoke-Item .\workspace\dspm\reports\DSPM_Model_Training_and_Explainability_Report.html
+```
+
+`evaluate`, `graphs`, and `report` regenerate or inspect the corresponding local evidence for a model UUID. Rerun training after importing independent labels and rebuilding the Phase 4 split manifest. See the [training guide](docs/DSPM_MODEL_TRAINING.md), [SHAP guide](docs/DSPM_SHAP_GUIDE.md), and [model API reference](docs/DSPM_API_REFERENCE.md).
