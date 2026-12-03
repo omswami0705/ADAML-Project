@@ -35,7 +35,7 @@ The inventory command checks the three approved tags through local Ollama. It re
 - `scripts` contains Windows setup and launch commands.
 - `docs` contains the [PRD](docs/PRD.md), [architecture](docs/ARCHITECTURE.md), [agent contracts](docs/AGENT_CONTRACTS.md), [DSPM design](docs/DSPM_DESIGN.md), and [roadmap](docs/DEVELOPMENT_ROADMAP.md).
 
-The desktop panels remain empty states. The local engine is usable through the API and CLI. Conversation execution, desktop upload and preview, agent scheduling, dataset discovery and DSPM scoring are planned capabilities.
+The Dataset Workspace supports CSV upload, preview, validation and confirmation. Dataset discovery and acquisition are available through the local API. Conversation execution, agent scheduling, and DSPM scoring remain future capabilities.
 
 ## Run the ML engine independently
 
@@ -48,3 +48,13 @@ Place a CSV in `workspace/datasets` and create a JSON request file with `dataset
 ```
 
 See the [engine guide](docs/ML_ENGINE.md), [algorithm registry](docs/SUPPORTED_ALGORITHMS.md), [preprocessing guide](docs/PREPROCESSING.md), and [ML API reference](docs/ML_API_REFERENCE.md) for request examples, reports and resource settings.
+
+## Test the dataset engine
+
+Run the Windows launcher, then upload a CSV from Dataset Workspace or send a CSV to the Dataset API. The backend exposes provider status and the discovery, selection, and download endpoints. OpenML needs no credentials for public datasets. Configure Kaggle only if you need its provider. Set `ADAML_DATASET_MAX_FILE_MB` and `ADAML_DATASET_CACHE_SECONDS` in `.env` to change backend limits.
+
+```powershell
+..venv\Scripts\python.exe -m pytest -q backend/tests/test_dataset_engine.py
+```
+
+See the [dataset engine guide](docs/DATASET_ENGINE.md), [provider setup](docs/DATASET_PROVIDERS.md), and [Dataset API reference](docs/DATASET_API_REFERENCE.md).

@@ -1,6 +1,6 @@
 /**
- * Creates the sandboxed ADAML window and handles fixed loopback health requests.
- * The renderer receives only the connection operations exposed by the preload.
+ * Creates the sandboxed ADAML window and handles fixed loopback health and CSV requests.
+ * The renderer receives only the operations exposed by the preload.
  */
 const { app, BrowserWindow, ipcMain } = require("electron");
 const { join } = require("node:path");
@@ -37,6 +37,46 @@ ipcMain.handle("adaml:health", async (event) => {
 ipcMain.handle("adaml:socket-url", (event) => {
   assertLocalRenderer(event);
   return `ws://127.0.0.1:${port}/ws`;
+});
+
+async function datasetRequest(path, options) {
+  const response = await fetch(`http://127.0.0.1:${port}/api/datasets/${path}`, {
+    ...options,
+    redirect: "error",
+    signal: AbortSignal.timeout(90000),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail?.message ?? "Dataset request failed.");
+  return data;
+}
+
+ipcMain.handle("adaml:upload-csv", async (event, name, content) => {
+  assertLocalRenderer(event);
+  if (typeof name !== "string" || name.length > 255 || !/\.csv$/i.test(name) ||
+      !(content instanceof ArrayBuffer) || content.byteLength > 64 * 1024 * 1024) {
+    throw new Error("Choose a CSV file up to 64 MiB.");
+  }
+  const dataset = await datasetRequest(`upload?filename=${encodeURIComponent(name)}`, {
+    method: "POST",
+    headers: { "Content-Type": "text/csv" },
+    body: Buffer.from(content),
+  });
+  const profile = await datasetRequest(`${dataset.id}/profile`);
+  return { dataset, profile };
+});
+
+ipcMain.handle("adaml:confirm-csv", (event, id, task, target) => {
+  assertLocalRenderer(event);
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id) ||
+      !["binary_classification", "multiclass_classification", "regression", "clustering"].includes(task) ||
+      (target !== null && (typeof target !== "string" || target.length > 200))) {
+    throw new Error("Choose a valid task and target.");
+  }
+  return datasetRequest(`${id}/validate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ approved: true, requirements: { problem_type: task, target } }),
+  });
 });
 
 function createWindow() {

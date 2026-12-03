@@ -1,5 +1,7 @@
-/** Presents the three Phase 1 workspace panels and their current empty states. */
-import type { ReactNode } from "react";
+/** Presents the ADAML panels and connects CSV actions to observable dataset activity. */
+import { useState, type ReactNode } from "react";
+import { useDatasetActivity } from "../hooks/useDatasetActivity";
+import { DatasetWorkspace } from "./DatasetWorkspace";
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -25,6 +27,8 @@ function EmptyState({ icon, title, children }: {
 }
 
 export function Workspace() {
+  const [runId, setRunId] = useState<string>();
+  const activity = useDatasetActivity(runId);
   return (
     <main className="workspace">
       <Panel title="Conversation">
@@ -33,14 +37,14 @@ export function Workspace() {
         </EmptyState>
       </Panel>
       <Panel title="Live agent activity">
-        <EmptyState icon="∿" title="No agent run yet">
+        {activity.length ? <ol className="space-y-2 p-4 text-sm" aria-live="polite">
+          {activity.map((message, index) => <li key={index}>{message}</li>)}
+        </ol> : <EmptyState icon="∿" title="No agent run yet">
           Progress, clarification questions, and agent outputs will appear here during a run.
-        </EmptyState>
+        </EmptyState>}
       </Panel>
       <Panel title="Dataset workspace">
-        <EmptyState icon="▦" title="No dataset selected">
-          Dataset preview, column types, and validation will appear here when a CSV is available.
-        </EmptyState>
+        <DatasetWorkspace onRun={setRunId} />
       </Panel>
     </main>
   );

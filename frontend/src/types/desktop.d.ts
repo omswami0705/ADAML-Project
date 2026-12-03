@@ -3,5 +3,21 @@ interface Window {
   adaml?: {
     health(): Promise<boolean>;
     socketUrl(): Promise<string>;
+    uploadCsv(name: string, content: ArrayBuffer): Promise<{ dataset: DatasetRecord; profile: DatasetProfile }>;
+    confirmCsv(id: string, task: string, target: string | null): Promise<DatasetRecord>;
   };
+}
+
+interface DatasetRecord {
+  id: string;
+  run_id: string;
+  ready: boolean;
+  metadata: { name: string; row_count: number; column_count: number };
+  validation: { errors: string[]; warnings: string[] };
+}
+
+interface DatasetProfile {
+  columns: string[];
+  dtypes: Record<string, string>;
+  preview: Record<string, string | number | boolean | null>[];
 }

@@ -1,5 +1,5 @@
 /**
- * Exposes two fixed-purpose IPC calls to the ADAML renderer.
+ * Exposes fixed-purpose connectivity and CSV calls to the ADAML renderer.
  * Electron's context bridge keeps Node and unrestricted IPC out of the page.
  */
 const { contextBridge, ipcRenderer } = require("electron");
@@ -7,4 +7,6 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("adaml", {
   health: () => ipcRenderer.invoke("adaml:health"),
   socketUrl: () => ipcRenderer.invoke("adaml:socket-url"),
+  uploadCsv: (name, content) => ipcRenderer.invoke("adaml:upload-csv", name, content),
+  confirmCsv: (id, task, target) => ipcRenderer.invoke("adaml:confirm-csv", id, task, target),
 });

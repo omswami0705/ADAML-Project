@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     )
     port: int = Field(default=8765, ge=1, le=65535)
     workspace: Path = Path("workspace")
+    dataset_max_file_mb: int = Field(default=64, ge=1, le=512)
+    dataset_cache_seconds: int = Field(default=3600, ge=0, le=86400)
 
     @property
     def workspace_path(self) -> Path:

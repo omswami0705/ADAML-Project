@@ -1,8 +1,9 @@
 """Define serializable Pydantic state for local tabular ML projects and runs."""
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 
 class ProblemType(StrEnum):
@@ -33,9 +34,26 @@ class DatasetRef(BaseModel):
     target_column: str | None = None
 
 
+class DatasetWorkflow(BaseModel):
+    mode: Literal["upload", "discovery", "synthetic"] | None = None
+    search_id: UUID | None = None
+    queries: list[str] = Field(default_factory=list)
+    candidates: list[dict[str, JsonValue]] = Field(default_factory=list)
+    selected_id: UUID | None = None
+    acquired_id: UUID | None = None
+    relative_path: str | None = None
+    target_column: str | None = None
+    metadata: dict[str, JsonValue] | None = None
+    validation: dict[str, JsonValue] | None = None
+    profile: dict[str, JsonValue] | None = None
+    clarification_required: bool = False
+    ready: bool = False
+
+
 class ProjectState(BaseModel):
     project_id: UUID = Field(default_factory=uuid4)
     run_id: UUID = Field(default_factory=uuid4)
     status: RunStatus = RunStatus.READY
     requirements: Requirements | None = None
     dataset: DatasetRef | None = None
+    dataset_workflow: DatasetWorkflow | None = None

@@ -6,6 +6,8 @@ dist/
 !.env.example
 credentials.json
 kaggle.json
+.kaggle/
+.dataset-cache.sqlite3*
 *.pem
 *.key
 __pycache__/
