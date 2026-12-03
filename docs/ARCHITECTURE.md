@@ -6,4 +6,4 @@ FastAPI validates settings with Pydantic and exposes health and WebSocket status
 
 The local inventory service checks only approved tags. Future generation will request allowed Ollama models on demand and release them before local training. User input and datasets stay local except explicit requests to dataset providers. Later execution should sanitize credentials and sensitive records before writing traces, and capture concise decision summaries and tool observations only.
 
-Empty backend directories reserve the database, services, dataset engine, ML engine, and DSPM boundaries. Frontend modules exist where Phase 1 uses them. Zustand and Plotly are deferred until shared workflows or charts need them.
+The ML engine processes local CSVs independently of agents. FastAPI supervises one spawned CPU worker and publishes run progress through the existing WebSocket. The ML engine guide describes the process boundary, artifacts, and resource controls. Reserved directories include the database, services, dataset discovery engine and DSPM. Zustand and Plotly are deferred until shared workflows or charts need them.

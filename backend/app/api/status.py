@@ -1,5 +1,14 @@
-"""Expose health and a WebSocket connection event for the desktop shell."""
-from fastapi import APIRouter, WebSocket
+"""Serve desktop health and stream a requested ADAML run's observable progress via WebSocket."""
+import asyncio
+import json
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
+
+from ..ml_engine.config import EngineError
+from ..ml_engine.jobs import run_directory
 
 router = APIRouter()
 
@@ -9,13 +18,65 @@ def health() -> dict[str, str]:
     return {"service": "adaml", "status": "ok"}
 
 
+def read_events(path: Path, offset: int):
+    events = []
+    if path.exists():
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            for _ in range(100):
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    break
+                events.append(json.loads(line))
+                offset = stream.tell()
+    return events, offset
+
+
 @router.websocket("/ws")
-async def status_socket(socket: WebSocket) -> None:
+async def status_socket(socket: WebSocket, run_id: UUID | None = None) -> None:
     # Chromium sends file:// from the packaged Electron renderer.
     if socket.headers.get("origin") not in (None, "null", "file://"):
         await socket.close(code=1008)
         return
+    if run_id is not None and (
+        socket.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
+        socket.headers.get("origin") == "null"
+    ):
+        await socket.close(code=1008)
+        return
+
     await socket.accept()
     await socket.send_json({"type": "connection_status", "status": "connected"})
-    while (await socket.receive())["type"] != "websocket.disconnect":
-        pass
+    if run_id is None:
+        while (await socket.receive())["type"] != "websocket.disconnect":
+            pass
+        return
+    try:
+        manager = socket.app.state.ml
+        trace = run_directory(manager.workspace, run_id) / "events.jsonl"
+        offset = 0
+        while True:
+            state = await run_in_threadpool(manager.status, run_id)
+            events, offset = await run_in_threadpool(read_events, trace, offset)
+            for event in events:
+                await socket.send_json({
+                    "type": "ml_progress", "run_id": str(run_id),
+                    **{key: event[key] for key in ("agent", "operation", "duration_ms", "timestamp", "tool_result", "error")},
+                })
+            if len(events) == 100:
+                continue
+            if state.status != "running":
+                await socket.send_json({"type": "ml_status", **state.model_dump(mode="json")})
+                await socket.close()
+                return
+            try:
+                message = await asyncio.wait_for(socket.receive(), timeout=0.25)
+                if message["type"] == "websocket.disconnect":
+                    return
+            except TimeoutError:
+                pass
+    except (EngineError, FileNotFoundError):
+        await socket.send_json({"type": "ml_error", "code": "run_not_found"})
+        await socket.close(code=1008)
+    except WebSocketDisconnect:
+        return

@@ -6,4 +6,4 @@
 4. Add local preprocessing, model selection, tuning, training, and evaluation with Pandas, NumPy, scikit-learn, XGBoost, Optuna and Joblib when needed. Use Plotly for result charts.
 5. Implement Jinja2 project exports, durable SQLite state, and full workflow verification. Add Zustand when shared renderer state calls for it.
 
-Only the first step is in the current implementation scope.
+The desktop foundation and independent ML engine are implemented. Agent coordination, discovery, UI integration, durable project state, and export remain upcoming work.

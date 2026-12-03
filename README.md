@@ -1,6 +1,6 @@
 # ADAML
 
-Agent-Driven Development and Automation for Machine Learning is a Windows-first desktop application for building local tabular ML projects. Phase 1 provides the Electron workspace, FastAPI connection, agent interfaces, and trace storage.
+Agent-Driven Development and Automation for Machine Learning is a Windows-first desktop application for building local tabular ML projects. The Electron workspace and agent interfaces are backed by FastAPI and an independent local ML engine.
 
 ## Setup on Windows
 
@@ -35,4 +35,16 @@ The inventory command checks the three approved tags through local Ollama. It re
 - `scripts` contains Windows setup and launch commands.
 - `docs` contains the [PRD](docs/PRD.md), [architecture](docs/ARCHITECTURE.md), [agent contracts](docs/AGENT_CONTRACTS.md), [DSPM design](docs/DSPM_DESIGN.md), and [roadmap](docs/DEVELOPMENT_ROADMAP.md).
 
-The Phase 1 panels are empty states. Conversation execution, upload and preview, agent scheduling, discovery, scoring, and local ML training are planned capabilities.
+The desktop panels remain empty states. The local engine is usable through the API and CLI. Conversation execution, desktop upload and preview, agent scheduling, dataset discovery and DSPM scoring are planned capabilities.
+
+## Run the ML engine independently
+
+Place a CSV in `workspace/datasets` and create a JSON request file with `dataset` (relative to the current directory for the CLI), `problem_type`, and `target` for supervised tasks.
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.app.ml_engine validate workspace/datasets/request.json
+.\.venv\Scripts\python.exe -m backend.app.ml_engine train workspace/datasets/request.json
+.\.venv\Scripts\python.exe -m pytest -q -s
+```
+
+See the [engine guide](docs/ML_ENGINE.md), [algorithm registry](docs/SUPPORTED_ALGORITHMS.md), [preprocessing guide](docs/PREPROCESSING.md), and [ML API reference](docs/ML_API_REFERENCE.md) for request examples, reports and resource settings.
