@@ -5,6 +5,7 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from starlette.concurrency import run_in_threadpool
 
 from .api.ml import router as ml_router
@@ -13,6 +14,7 @@ from .api.dspm import router as dspm_router
 from .api.dspm_models import router as dspm_models_router
 from .api.status import router as status_router
 from .api.llm import router as llm_router
+from .api.workflows import router as workflow_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
 from .dataset_engine.storage import DatasetError
@@ -20,6 +22,7 @@ from .dspm.model_jobs import ModelJobs
 from .ml_engine.config import Limits
 from .ml_engine.jobs import RunManager
 from .llm.service import LLMError, LocalLLM
+from .orchestrator.manager import WorkflowError, WorkflowManager
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -38,13 +41,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 config.workspace_path, client, Limits(max_file_mb=config.dataset_max_file_mb),
                 ttl=config.dataset_cache_seconds,
             )
-            try:
-                yield
-            finally:
-                await app.state.llm.close()
-                await app.state.dspm_jobs.close()
-                await app.state.datasets.close()
-                await run_in_threadpool(app.state.ml.close)
+            checkpoint = config.workspace_path.resolve() / "workflows" / "checkpoints.sqlite3"
+            if checkpoint.resolve() != checkpoint:
+                raise ValueError("Workflow checkpoints must stay inside managed storage.")
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            async with AsyncSqliteSaver.from_conn_string(str(checkpoint)) as saver:
+                app.state.workflows = WorkflowManager(app, saver)
+                try:
+                    yield
+                finally:
+                    await app.state.workflows.close()
+                    await app.state.llm.close()
+                    await app.state.dspm_jobs.close()
+                    await app.state.datasets.close()
+                    await run_in_threadpool(app.state.ml.close)
 
     app = FastAPI(title="ADAML", version="0.2.0", lifespan=lifespan)
     app.state.dspm_root = config.workspace_path.resolve() / "dspm"
@@ -54,6 +64,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(dspm_router)
     app.include_router(dspm_models_router)
     app.include_router(llm_router)
+    app.include_router(workflow_router)
+
+    @app.exception_handler(WorkflowError)
+    async def workflow_error(_request: Request, error: WorkflowError):
+        return JSONResponse({"detail": {"code": "workflow_error", "message": str(error)}}, status_code=error.status)
 
     @app.exception_handler(LLMError)
     async def llm_error(_request: Request, error: LLMError):
@@ -69,7 +84,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def protect_local_routes(request: Request, call_next):
         same_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/")) and (
+        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/", "/api/workflows")) and (
             request.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
             request.headers.get("origin") not in (None, "file://", same_origin)
         ):

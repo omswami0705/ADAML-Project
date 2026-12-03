@@ -1,0 +1,101 @@
+"""Exercise real LangGraph checkpoints, user decisions and the local CPU training workflow."""
+from time import monotonic, sleep
+
+from fastapi.testclient import TestClient
+from sklearn.datasets import load_iris
+
+from backend.app.core.config import Settings
+from backend.app.main import create_app
+from backend.app.agents.workflow_agents import Agents
+from backend.app.ml_engine.config import EngineError
+
+
+def wait(client, run, expected):
+    deadline = monotonic() + 45
+    while monotonic() < deadline:
+        status = client.get(f"/api/workflows/{run}").json()
+        if status["status"] != "running":
+            assert status["status"] == expected, status
+            return
+        sleep(0.08)
+    raise AssertionError("Workflow did not finish within the test budget.")
+
+
+def respond(client, run, kind, **options):
+    body = client.get(f"/api/workflows/{run}/interactions").json()["pending"]
+    assert body["kind"] == kind
+    response = client.post(f"/api/workflows/{run}/interactions/{body['id']}/respond", json={"approved": True, **options})
+    assert response.status_code == 202, response.text
+
+
+def test_upload_restart_resume_and_training(tmp_path):
+    settings = Settings(workspace=tmp_path)
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as client:
+        iris = load_iris(as_frame=True).frame.to_csv(index=False)
+        dataset = client.post("/api/datasets/upload?filename=iris.csv", content=iris, headers={"Content-Type": "text/csv"})
+        assert dataset.status_code == 201, dataset.text
+        record = dataset.json()
+        start = client.post("/api/workflows/start", json={"prompt": "classify Iris", "use_llm": False, "dataset_id": record["id"]})
+        assert start.status_code == 202, start.text
+        run = start.json()["run_id"]
+        wait(client, run, "waiting_for_user")
+
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as client:
+        respond(client, run, "requirements", problem_type="multiclass_classification", target="target")
+        wait(client, run, "waiting_for_user")
+        respond(client, run, "preprocessing")
+        wait(client, run, "waiting_for_user")
+        respond(client, run, "training")
+        wait(client, run, "completed")
+        state = client.get(f"/api/workflows/{run}/state").json()
+        assert len(state["agents"]) == 8
+        assert state["data"]["evaluation"]["metrics"]["accuracy"] > 0.8
+        assert state["data"]["development"]["validation"]["validation_status"] == "passed"
+        assert "flowchart" in client.get(f"/api/workflows/{run}/graph").json()["mermaid"]
+        with client.websocket_connect(f"ws://127.0.0.1/ws?workflow_run_id={run}") as socket:
+            types = []
+            while True:
+                item = socket.receive_json()
+                types.append(item["type"])
+                if item["type"] == "workflow.status":
+                    break
+        assert "workflow.agent.finished" in types and "workflow.interaction.answered" in types
+
+
+def test_unsupported_and_user_cancellation(tmp_path):
+    with TestClient(create_app(Settings(workspace=tmp_path)), base_url="http://127.0.0.1") as client:
+        unsupported = client.post("/api/workflows/start", json={"prompt": "Use reinforcement learning", "use_llm": False}).json()["run_id"]
+        wait(client, unsupported, "failed")
+        paused = client.post("/api/workflows/start", json={"prompt": "An unspecified workflow", "use_llm": False}).json()["run_id"]
+        wait(client, paused, "waiting_for_user")
+        assert client.post(f"/api/workflows/{paused}/cancel").json()["status"] == "cancelled"
+        assert client.post(f"/api/workflows/{paused}/resume").status_code == 409
+
+
+def test_synthetic_regression_and_clustering_with_retry(tmp_path, monkeypatch):
+    original = Agents.training
+    failed = set()
+
+    async def fail_once(self, state):
+        if state.answer and state.input.problem_type == "clustering" and state.run_id not in failed:
+            failed.add(state.run_id)
+            raise EngineError("Injected recoverable training failure.")
+        return await original(self, state)
+
+    monkeypatch.setattr(Agents, "training", fail_once)
+    with TestClient(create_app(Settings(workspace=tmp_path)), base_url="http://127.0.0.1") as client:
+        for task, metric in (("regression", "rmse"), ("clustering", "silhouette")):
+            run = client.post("/api/workflows/start", json={"prompt": f"Run {task}", "problem_type": task,
+                                                           "use_llm": False}).json()["run_id"]
+            wait(client, run, "waiting_for_user")
+            respond(client, run, "dataset", synthetic=True)
+            wait(client, run, "waiting_for_user")
+            respond(client, run, "preprocessing")
+            wait(client, run, "waiting_for_user")
+            respond(client, run, "training")
+            if task == "clustering":
+                wait(client, run, "failed")
+                assert client.post(f"/api/workflows/{run}/retry").status_code == 202
+            wait(client, run, "completed")
+            state = client.get(f"/api/workflows/{run}/state").json()
+            assert state["data"]["evaluation"]["metrics"][metric] is not None

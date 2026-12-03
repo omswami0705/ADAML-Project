@@ -1,5 +1,7 @@
 # Agent contracts
 
+The running Phase 7 graph uses the typed Run, Input, Interaction, Answer and AgentResult contracts. Its registry lists the input and output keys for each of the eight concrete stages. The earlier generic agent contract remains available. See [workflow architecture](MULTI_AGENT_ARCHITECTURE.md) and [shared state](SHARED_PROJECT_STATE.md).
+
 The orchestrator accepts a ProjectState and returns updated state. Its resume interface takes a run UUID and user answers. Future conditional routing pauses for requirement clarification or dataset selection. Specialized agents use the generic Agent protocol and receive AgentContext with run identity, input source, and output destination.
 
 | Agent | Input | Output |

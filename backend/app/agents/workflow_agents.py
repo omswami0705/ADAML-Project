@@ -1,0 +1,302 @@
+"""Implement the eight ADAML stages by composing existing dataset, LLM and local ML services."""
+import asyncio
+import json
+from pathlib import Path
+from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
+
+from jinja2 import Environment, StrictUndefined
+from pydantic import BaseModel, Field, JsonValue
+
+from ..api.ml import local_csv
+from ..dataset_engine.schemas import Download, Requirements as DatasetRequirements, SearchRequest, Synthetic
+from ..dataset_engine.storage import DatasetError
+from ..dspm.collection import record as catalog_record
+from ..dspm.embeddings import Embeddings, embedding_text
+from ..dspm.features import baseline, calculate
+from ..dspm.model_data import DataError
+from ..dspm.model_explain import explain
+from ..dspm.model_registry import load_model
+from ..dspm.schemas import Problem, utc
+from ..dataset_engine.schemas import Metadata
+from ..llm.schemas import Generate, Requirements, Task
+from ..llm.service import LLMError, requirement_checks
+from ..ml_engine.config import EngineError, Limits, Preprocessing, Request
+from ..ml_engine.engine import inspect, write_json
+from ..ml_engine.jobs import run_directory
+from ..ml_engine.resources import snapshot
+from ..orchestrator.state import Interaction, Run
+from ..schemas.project import ProblemType
+from .base import AgentName
+
+REGISTRY = {
+    AgentName.REQUIREMENTS: ("Extract and confirm requirements", (), ("requirements",), ("Ollama", "requirement_checks"), 150),
+    AgentName.RESOURCES: ("Measure local resources", (), ("resources",), ("psutil",), 8),
+    AgentName.DATASET: ("Acquire or validate a confirmed CSV", ("requirements",), ("dataset",), ("DatasetEngine", "DSPM"), 180),
+    AgentName.ENGINEERING: ("Profile the dataset and plan fold-local transformations", ("dataset",), ("profile", "preprocessing"), ("pandas", "ML inspect"), 30),
+    AgentName.SELECTION: ("Recommend bounded CPU estimators", ("preprocessing",), ("models",), ("ML registry",), 30),
+    AgentName.TRAINING: ("Run the existing CPU training worker", ("models",), ("training_id",), ("RunManager",), 330),
+    AgentName.EVALUATION: ("Read the genuine held-out evaluation", ("training_id",), ("evaluation",), ("ML reports",), 15),
+    AgentName.DEVELOPMENT: ("Render and validate a local project preview", ("evaluation",), ("development",), ("Jinja2", "AST"), 15),
+}
+MIB = 1024**2
+
+
+class AgentResult(BaseModel):
+    updates: dict[str, JsonValue] = Field(default_factory=dict)
+    interaction: Interaction | None = None
+
+
+def pause(agent, kind, question, options=None, **updates):
+    return AgentResult(updates=updates, interaction=Interaction(id=uuid4(), agent=agent, kind=kind, question=question, options=options or []))
+
+
+def read(path):
+    if not path.is_file() or path.resolve() != path:
+        raise EngineError("Expected local result artifact is unavailable.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class Agents:
+    def __init__(self, app):
+        self.app = app
+        self.workspace = app.state.ml.workspace
+
+    def folder(self, state, agent):
+        base = run_directory(self.workspace, state.run_id)
+        path = base / agent
+        if path.resolve() != path:
+            raise EngineError("Unsafe agent artifact folder.")
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    async def requirements(self, state):
+        config, answer = state.input, state.answer
+        prior = state.data.get("draft_requirements")
+        if prior is None:
+            prior = Requirements(project_title="Local tabular ML", problem_statement=config.prompt[:800],
+                                 problem_type=config.problem_type or "unknown", target_description=config.target).model_dump(mode="json")
+            if config.use_llm and config.problem_type is None:
+                try:
+                    response = await self.app.state.llm.request(Task.REQUIREMENTS, Generate(prompt=config.prompt,
+                                        project_id=state.project_id, run_id=state.run_id))
+                    prior = {key: value for key, value in response["output"].items() if key != "validation"}
+                    prior["invocation_id"] = response["invocation_id"]
+                except LLMError as error:
+                    prior["llm_fallback"] = error.code
+        task = answer.problem_type if answer and answer.problem_type else config.problem_type or prior["problem_type"]
+        if task == "unsupported" or any(word in config.prompt.casefold() for word in ("reinforcement learning", "time series forecasting", "computer vision", "deep learning", "nlp model training")):
+            raise EngineError("Only local CSV classification, regression and clustering are supported.")
+        # A model-inferred task requires explicit confirmation before acting on it.
+        if task == "unknown" or (config.problem_type is None and answer is None):
+            options = [{"problem_type": item.value} for item in ProblemType]
+            return pause(AgentName.REQUIREMENTS, "requirements", "Confirm the task and supply the target column when known.", options, draft_requirements=prior)
+        target = (answer.target if answer and answer.target else config.target)
+        dataset = (answer.dataset_id if answer else None) or config.dataset_id
+        req = {**prior, "problem_type": str(task), "target_column": None if task == ProblemType.CLUSTERING else target,
+               "dataset_id": str(dataset) if dataset else None,
+               "search": bool(config.search or (answer and answer.search))}
+        validated = Requirements.model_validate({key: value for key, value in req.items() if key in Requirements.model_fields})
+        req["checks"] = requirement_checks(validated, {"selected_dataset": bool(dataset)})
+        return AgentResult(updates={"requirements": req})
+
+    async def resource_analysis(self, state):
+        resources = await asyncio.to_thread(snapshot, self.workspace)
+        if resources["available_ram_bytes"] < 512 * MIB or resources["available_storage_bytes"] < 32 * MIB:
+            return pause(AgentName.RESOURCES, "resources", "Free memory or disk space, then retry the resource check.", resources=resources)
+        resources.update(gpu=None, threads=min(2, resources["logical_cores"]), max_models=3, train_timeout_seconds=300)
+        return AgentResult(updates={"resources": resources})
+
+    async def dataset(self, state):
+        engine = self.app.state.datasets
+        req, answer = state.data["requirements"], state.answer
+        task = ProblemType(req["problem_type"])
+        target = answer.target if answer and answer.target else req.get("target_column")
+        identifier = (answer.dataset_id if answer else None) or req.get("dataset_id")
+        search_id = uuid5(NAMESPACE_URL, f"{state.run_id}:dataset-search")
+        options = state.data.get("dataset_candidates")
+        if answer and answer.candidate_id:
+            if not options or str(answer.candidate_id) not in {row["id"] for row in options}:
+                raise EngineError("Choose a shortlisted candidate.")
+            engine.select(search_id, answer.candidate_id, reviewed=answer.approved)
+            try:
+                result = await engine.download(uuid5(NAMESPACE_URL, f"{state.run_id}:{answer.candidate_id}:download"),
+                                answer.candidate_id, Download(search_id=search_id, member=answer.member))
+            except DatasetError as error:
+                return pause(AgentName.DATASET, "acquisition", str(error),
+                             [{"member": name, "candidate_id": str(answer.candidate_id)} for name in error.details.get("files", [])])
+            identifier = result["id"]
+            target = target or result["metadata"].get("target_column")
+        elif answer and answer.synthetic:
+            key = f"{state.run_id}:synthetic"
+            existing = engine.cache.get("workflow_synthetic", key)
+            result = engine.record(UUID(existing["id"])) if existing else await asyncio.to_thread(
+                engine.synthetic, Synthetic(problem_type=task, approved=answer.approved), state.run_id)
+            engine.cache.put("workflow_synthetic", key, {"id": result["id"]})
+            identifier = result["id"]
+            target = result["metadata"]["target_column"]
+        elif not identifier:
+            if req["search"] or (answer and answer.search):
+                if not options:
+                    query = SearchRequest(problem_statement=req["problem_statement"], problem_type=task,
+                                          target=target or req.get("target_description"), domain=req.get("domain") or "",
+                                          expected_features=req.get("expected_features", []))
+                    found = await engine.search(search_id, query)
+                    options = found["candidates"]
+                    evidence = {"search_id": str(search_id), "providers": found["providers"], "method": found["method"]}
+                    if options:
+                        if self.app.state.llm.training_busy():
+                            raise EngineError("Wait for local training before calculating dataset embeddings.")
+                        async with self.app.state.llm.gate:
+                            options, method = await asyncio.to_thread(self.rank_candidates, state, query, options)
+                        evidence["dspm_method"] = method
+                    write_json(self.folder(state, AgentName.DATASET) / "candidate_evidence.json", {"candidates": options, **evidence})
+                    options = [{"id": row["id"], "metadata": {"name": row["metadata"]["name"]},
+                                "compatibility": row["compatibility"], "ranking_score": row.get("ranking_score")}
+                               for row in options]
+                menu = [{"candidate_id": row["id"], "name": row["metadata"]["name"], "compatibility": row["compatibility"]} for row in options or []]
+                return pause(AgentName.DATASET, "acquisition", "Choose a listed dataset and confirm its terms, upload a CSV, or explicitly approve synthetic data.",
+                             menu, dataset_candidates=options or [])
+            return pause(AgentName.DATASET, "dataset", "Upload a CSV and supply its dataset ID, request search, or explicitly approve synthetic data.")
+        identifier = UUID(str(identifier))
+        metadata = engine.record(identifier)
+        target = None if task == ProblemType.CLUSTERING else target
+        if task != ProblemType.CLUSTERING and not target:
+            return pause(AgentName.DATASET, "dataset", "Choose the target column.", [{"target": name, "dataset_id": str(identifier)} for name in metadata.get("possible_targets", [])],
+                         requirements={**req, "dataset_id": str(identifier)})
+        result = await asyncio.to_thread(engine.confirm, identifier,
+                  DatasetRequirements(problem_type=task, target=target), True)
+        if not result["ready"]:
+            return pause(AgentName.DATASET, "dataset", "The CSV failed validation. Select another dataset or correct the target.",
+                         [{"issues": result["validation"]["errors"], "dataset_id": str(identifier)}],
+                         requirements={**req, "dataset_id": str(identifier)})
+        return AgentResult(updates={"dataset": {"id": str(identifier), "path": result["relative_path"], "target": target}})
+
+    def rank_candidates(self, state, query, options):
+        root = self.workspace / "dspm"
+        problem = Problem(problem_id="PROB_000", problem_family_id="workflow", title="Workflow dataset selection",
+                          requirements=DatasetRequirements.model_validate(query.model_dump(exclude={"refresh", "limit"})),
+                          target_description=query.target, minimum_rows=12)
+        pipeline = model = None
+        try:
+            pipeline, model = load_model(root, state.input.dspm_model_id, state.input.allow_experimental_dspm)
+        except DataError as error:
+            if state.input.dspm_model_id:
+                raise EngineError(str(error)) from error
+        items = [catalog_record(Metadata.model_validate(row["metadata"]), utc()) for row in options]
+        vectors = Embeddings(self.workspace / "llm", keep_alive=0).encode(
+            [embedding_text(problem=problem), *(embedding_text(metadata=item.metadata) for item in items)])
+        for row, item in zip(options, items, strict=True):
+            values, evidence, compatibility = calculate(problem, item, vectors)
+            row.update(feature_values=values, feature_evidence=evidence, compatibility=compatibility)
+            if model:
+                prediction = explain(pipeline, model, values, row["id"], query.problem_type)
+                row.update(dspm_prediction=prediction, ranking_score=prediction["displayed_suitability_score"])
+            else:
+                score = baseline(values)
+                row.update(preliminary_baseline=score, ranking_score=score["score"])
+        options.sort(key=lambda row: -(row["ranking_score"] if row["ranking_score"] is not None else -1))
+        return options[:6], "dspm" if model else "preliminary_rule_baseline"
+
+    def ml_request(self, state):
+        dataset = state.data["dataset"]
+        return Request(dataset=local_csv(self.workspace, Path(dataset["path"])), target=dataset["target"],
+                       problem_type=ProblemType(state.data["requirements"]["problem_type"]),
+                       preprocessing=Preprocessing.model_validate(state.data.get("preprocessing", {})),
+                       optimize=state.input.optimize, models=[item["name"] for item in state.data.get("models", [])],
+                       limits=Limits(threads=state.data["resources"]["threads"]))
+
+    async def data_engineering(self, state):
+        planned = Preprocessing()
+        profile = await asyncio.to_thread(inspect, self.ml_request(state), "profile", self.workspace)
+        profile.pop("preview", None)
+        folder = self.folder(state, AgentName.ENGINEERING)
+        write_json(folder / "dataset_profile.json", profile)
+        write_json(folder / "preprocessing_plan.json", {"method": "Fit transformations independently in training folds.",
+                                                       "options": planned.model_dump(mode="json")})
+        summary = {key: profile.get(key) for key in ("rows", "column_count", "dtypes", "missing", "duplicates")}
+        if state.answer is None:
+            return pause(AgentName.ENGINEERING, "preprocessing", "Review the data profile and confirm preprocessing, or supply supported overrides.",
+                         [{"defaults": planned.model_dump(mode="json")}], profile=summary)
+        return AgentResult(updates={"profile": summary, "preprocessing": (state.answer.preprocessing or planned).model_dump(mode="json")})
+
+    async def model_selection(self, state):
+        models = await asyncio.to_thread(inspect, self.ml_request(state), "recommend", self.workspace)
+        return AgentResult(updates={"models": models})
+
+    async def training(self, state):
+        if state.answer is None:
+            return pause(AgentName.TRAINING, "training", "Confirm CPU training with the recommended candidates.",
+                         [{"models": [row["name"] for row in state.data["models"]], "optimize": state.input.optimize}])
+        manager = self.app.state.ml
+        identifier = uuid5(NAMESPACE_URL, f"{state.run_id}:training:{state.retries}")
+        folder = run_directory(self.workspace, identifier)
+        if not (folder / "status.json").is_file():
+            if self.app.state.llm.gate.locked() or self.app.state.dspm_jobs.active:
+                raise EngineError("Local intelligence or DSPM training is using the compute budget.")
+            manager.start(self.ml_request(state), run_id=identifier)
+        try:
+            while True:
+                status = manager.status(identifier)
+                if status.status == "complete":
+                    return AgentResult(updates={"training_id": str(identifier)})
+                if status.status not in {"running", "cancelling"}:
+                    raise EngineError(status.error or f"Training ended with status {status.status}.")
+                await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            try:
+                manager.cancel(identifier)
+            except EngineError:
+                pass
+            raise
+
+    async def evaluation(self, state):
+        folder = run_directory(self.workspace, UUID(state.data["training_id"]))
+        evaluation = read(folder / "evaluation_report.json")
+        selected = read(folder / "model_metadata.json")
+        return AgentResult(updates={"evaluation": evaluation, "selected_model": {"algorithm": selected["algorithm"],
+                                  "supports_prediction": selected["supports_prediction"]}})
+
+    async def development(self, state):
+        from ..llm.code_validation import validate_code
+        folder = self.folder(state, AgentName.DEVELOPMENT)
+        template = Environment(undefined=StrictUndefined).from_string('''"""Describe and retrieve the verified ADAML run results for this project."""
+def result_manifest():
+    return {"run_id": {{ run_id }}, "algorithm": {{ algorithm }}, "evaluation_split": {{ split }}}
+''')
+        code = template.render(run_id=repr(state.data["training_id"]), algorithm=repr(state.data["selected_model"]["algorithm"]),
+                               split=repr(state.data["evaluation"]["split"]))
+        validation = validate_code(code, "project_preview.py")
+        if validation["validation_status"] != "passed":
+            raise EngineError("Project preview did not pass static validation.")
+        (folder / "project_preview.py").write_text(code, encoding="utf-8")
+        (folder / "README.md").write_text("# Local project preview\n\nRun artifacts and evaluation remain in the local workspace.\n", encoding="utf-8")
+        files = ["development/project_preview.py", "development/README.md"]
+        specification = {"title": state.data["requirements"]["project_title"],
+                         "description": state.data["requirements"]["problem_statement"],
+                         "dataset": state.data["dataset"], "preprocessing": state.data["preprocessing"],
+                         "selected_model": state.data["selected_model"], "training_run": state.data["training_id"],
+                         "evaluation": state.data["evaluation"]["split"], "engine": "backend.app.ml_engine"}
+        invocation = None
+        if state.input.customize_preview and state.input.use_llm and state.data["selected_model"]["supports_prediction"]:
+            try:
+                response = await self.app.state.llm.request(Task.CODE, Generate(
+                    prompt="Create a short documented predict_rows(model, rows) function using an already fitted tabular model. Return model.predict(rows).",
+                    context={"filename": "prediction_preview.py"}, run_id=state.run_id, project_id=state.project_id))
+                custom = response["output"]
+                (folder / "prediction_preview.py").write_text(custom["code"], encoding="utf-8")
+                files.append("development/prediction_preview.py")
+                invocation = response["invocation_id"]
+            except LLMError as error:
+                specification["customization_fallback"] = error.code
+        manifests = {
+            "project_specification": specification,
+            "project_structure": {"files": files},
+            "dependency_manifest": {"packages": ["pandas", "scikit-learn", "joblib"]},
+            "generated_code_manifest": {"files": files, "llm_invocation": invocation, "executed": False},
+            "code_validation_report": validation,
+            "deployment_guidance": {"scope": "local preview", "prediction_supported": state.data["selected_model"]["supports_prediction"]},
+        }
+        for name, payload in manifests.items():
+            write_json(folder / f"{name}.json", payload)
+        return AgentResult(updates={"development": {"files": [*files, *(f"development/{name}.json" for name in manifests)],
+                                                       "validation": validation, "llm_invocation": invocation}})

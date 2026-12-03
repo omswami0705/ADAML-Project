@@ -62,12 +62,12 @@ class RunManager:
         self.active = None
         self.closed = False
 
-    def start(self, request: Request) -> JobState:
+    def start(self, request: Request, run_id: UUID | None = None) -> JobState:
         request = request.model_copy(update={"dataset": request.dataset.resolve()})
         with self.lock:
             if self.closed or self.active is not None:
                 raise Busy("A training worker is active or the service is shutting down.")
-            run_id = uuid4()
+            run_id = run_id or uuid4()
             directory = run_directory(self.workspace, run_id)
             directory.mkdir(parents=True, exist_ok=False)
             state = self._set(directory, run_id, "running")

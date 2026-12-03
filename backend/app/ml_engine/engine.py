@@ -3,7 +3,7 @@ import json
 import os
 from importlib.metadata import version
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import joblib
@@ -31,10 +31,17 @@ class TracePayload(BaseModel):
 
 
 def write_json(destination: Path, payload) -> None:
-    temporary = destination.with_suffix(".tmp")
+    temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
     try:
         temporary.write_text(json.dumps(clean_json(payload), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        os.replace(temporary, destination)
+        for attempt in range(4):
+            try:
+                os.replace(temporary, destination)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 3:
+                    raise
+                sleep(0.025 * (attempt + 1))
     finally:
         temporary.unlink(missing_ok=True)
 

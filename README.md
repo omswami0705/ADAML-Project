@@ -100,3 +100,13 @@ Invoke-Item .\workspace\llm\reports\Local_LLM_Integration_Report.html
 ```
 
 See the [Ollama configuration](docs/OLLAMA_CONFIGURATION.md) and [local LLM API reference](docs/LLM_API_REFERENCE.md) for troubleshooting, model tags and inspector access.
+
+## Run an agent workflow
+
+Start ADAML and open the backend's `/docs` page. Upload a CSV with `POST /api/datasets/upload`, then start a run with `POST /api/workflows/start` using the returned dataset UUID. Or enable `search` to request provider candidates. Poll the run and respond to each pending interaction. Open `/api/workflows/{run_id}/inspector` for the faculty report.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q backend/tests/test_workflows.py
+```
+
+See the [workflow API reference](docs/WORKFLOW_API_REFERENCE.md) and [faculty demo](docs/MULTI_AGENT_FACULTY_DEMONSTRATION.md).
