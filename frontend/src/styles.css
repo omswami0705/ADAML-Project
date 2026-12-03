@@ -1,0 +1,74 @@
+/* Defines the desktop layout and empty-state styling on top of Tailwind. */
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: #101319;
+  color: #eef2fa;
+}
+
+.topbar {
+  @apply flex items-center justify-between gap-4;
+  min-height: 70px;
+  padding: 12px 24px;
+  border-bottom: 1px solid #252d3a;
+}
+
+.brand-mark, .panel-icon {
+  @apply grid place-items-center rounded-xl;
+  background: #222a43;
+  color: #bbcaff;
+}
+
+.brand-mark {
+  width: 36px;
+  height: 36px;
+  font-weight: 750;
+}
+
+h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: .04em; }
+
+.status {
+  @apply rounded-full px-3 py-1 text-xs;
+  border: 1px solid #384255;
+  color: #cbd4e3;
+}
+
+.status[data-connected="true"] { color: #a8efd2; border-color: #356551; }
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
+  gap: 14px;
+  padding: 18px 24px 24px;
+  min-height: calc(100vh - 70px);
+}
+
+.panel {
+  @apply flex flex-col rounded-2xl;
+  min-height: 290px;
+  background: #171c25;
+  border: 1px solid #2a3241;
+}
+
+.panel h2 {
+  padding: 17px 18px;
+  font-size: .92rem;
+  font-weight: 650;
+  border-bottom: 1px solid #2a3241;
+}
+
+.empty-state {
+  @apply flex flex-1 flex-col items-center justify-center text-center;
+  gap: 10px;
+  padding: 24px 16px;
+}
+
+.panel-icon { width: 47px; height: 47px; font-size: 1.55rem; }
+.empty-state h3 { font-weight: 650; }
+.empty-state p { color: #aeb9cd; max-width: 29ch; font-size: .85rem; line-height: 1.55; }
+
+@media (max-width: 740px) {
+  .workspace { grid-template-columns: 1fr; }
+}
