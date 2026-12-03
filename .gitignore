@@ -9,6 +9,7 @@ kaggle.json
 .kaggle/
 .dataset-cache.sqlite3*
 /workspace/dspm/
+/workspace/llm/
 *.pem
 *.key
 __pycache__/

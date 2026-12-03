@@ -69,7 +69,9 @@ def readiness(request: Request):
 
 
 @router.post("/train", status_code=202)
-def train(payload: TrainingOptions, request: Request):
+async def train(payload: TrainingOptions, request: Request):
+    if request.app.state.llm.gate.locked():
+        raise error(409, "Wait for local Ollama inference before starting training.")
     try:
         return request.app.state.dspm_jobs.start(payload)
     except DataError as failure:

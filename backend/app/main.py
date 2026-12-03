@@ -12,12 +12,14 @@ from .api.datasets import router as dataset_router
 from .api.dspm import router as dspm_router
 from .api.dspm_models import router as dspm_models_router
 from .api.status import router as status_router
+from .api.llm import router as llm_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
 from .dataset_engine.storage import DatasetError
 from .dspm.model_jobs import ModelJobs
 from .ml_engine.config import Limits
 from .ml_engine.jobs import RunManager
+from .llm.service import LLMError, LocalLLM
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,6 +29,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         app.state.ml = RunManager(config.workspace_path)
         app.state.dspm_jobs = ModelJobs(app.state.dspm_root)
+        app.state.llm = LocalLLM(config.workspace_path, config.ollama_host, config.ollama_timeout_seconds,
+                                 training_busy=lambda: bool(app.state.ml.active or app.state.dspm_jobs.active),
+                                 trace_days=config.llm_trace_days, context_tokens=config.llm_context_tokens,
+                                 output_tokens=config.llm_output_tokens)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             app.state.datasets = DatasetEngine(
                 config.workspace_path, client, Limits(max_file_mb=config.dataset_max_file_mb),
@@ -35,6 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 yield
             finally:
+                await app.state.llm.close()
                 await app.state.dspm_jobs.close()
                 await app.state.datasets.close()
                 await run_in_threadpool(app.state.ml.close)
@@ -46,6 +53,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(dataset_router)
     app.include_router(dspm_router)
     app.include_router(dspm_models_router)
+    app.include_router(llm_router)
+
+    @app.exception_handler(LLMError)
+    async def llm_error(_request: Request, error: LLMError):
+        return JSONResponse({"detail": {"code": error.code, "message": str(error),
+                            "invocation_id": str(error.invocation_id) if error.invocation_id else None}},
+                            status_code=error.status)
 
     @app.exception_handler(DatasetError)
     async def dataset_error(_request: Request, error: DatasetError):
@@ -55,7 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def protect_local_routes(request: Request, call_next):
         same_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/")) and (
+        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/")) and (
             request.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
             request.headers.get("origin") not in (None, "file://", same_origin)
         ):

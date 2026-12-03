@@ -83,3 +83,20 @@ Invoke-Item .\workspace\dspm\reports\DSPM_Model_Training_and_Explainability_Repo
 ```
 
 `evaluate`, `graphs`, and `report` regenerate or inspect the corresponding local evidence for a model UUID. Rerun training after importing independent labels and rebuilding the Phase 4 split manifest. See the [training guide](docs/DSPM_MODEL_TRAINING.md), [SHAP guide](docs/DSPM_SHAP_GUIDE.md), and [model API reference](docs/DSPM_API_REFERENCE.md).
+
+## Use local Ollama intelligence
+
+Start Ollama, verify the approved tags with `ollama list`, and start ADAML. Use the configured loopback port to call typed endpoints.
+
+```powershell
+$llm = 'http://127.0.0.1:8765/api/llm'
+$body = @{prompt='I want to predict customer churn using a CSV dataset.'} | ConvertTo-Json
+Invoke-RestMethod "$llm/requirements/analyze" -Method Post -ContentType application/json -Body $body
+$code = @{prompt='Write a function that fits LogisticRegression on X and y.'; context=@{filename='train.py'}} | ConvertTo-Json
+Invoke-RestMethod "$llm/code/generate" -Method Post -ContentType application/json -Body $code
+.\.venv\Scripts\python.exe -m pytest -q backend/tests/test_local_llm.py
+.\.venv\Scripts\python.exe -m backend.app.llm
+Invoke-Item .\workspace\llm\reports\Local_LLM_Integration_Report.html
+```
+
+See the [Ollama configuration](docs/OLLAMA_CONFIGURATION.md) and [local LLM API reference](docs/LLM_API_REFERENCE.md) for troubleshooting, model tags and inspector access.

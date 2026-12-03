@@ -85,7 +85,9 @@ def recommend_models(payload: Request, request: HttpRequest):
 
 
 @router.post("/train", status_code=202, response_model=JobState)
-def train(payload: Request, request: HttpRequest):
+async def train(payload: Request, request: HttpRequest):
+    if request.app.state.llm.gate.locked():
+        raise api_error(409, "llm_busy", "Wait for local Ollama inference before starting training.")
     try:
         return request.app.state.ml.start(resolved(payload, request))
     except Busy as error:

@@ -34,12 +34,12 @@ def read_events(path: Path, offset: int):
 
 @router.websocket("/ws")
 async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_run_id: UUID | None = None,
-                        dspm_run_id: UUID | None = None) -> None:
+                        dspm_run_id: UUID | None = None, llm_invocation_id: UUID | None = None) -> None:
     # Chromium sends file:// from the packaged Electron renderer.
     if socket.headers.get("origin") not in (None, "null", "file://"):
         await socket.close(code=1008)
         return
-    if (run_id is not None or dataset_run_id is not None or dspm_run_id is not None) and (
+    if (run_id is not None or dataset_run_id is not None or dspm_run_id is not None or llm_invocation_id is not None) and (
         socket.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
         socket.headers.get("origin") == "null"
     ):
@@ -48,6 +48,9 @@ async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_r
 
     await socket.accept()
     await socket.send_json({"type": "connection_status", "status": "connected"})
+    if llm_invocation_id is not None:
+        await stream_llm(socket, llm_invocation_id)
+        return
     if dspm_run_id is not None:
         await stream_dspm(socket, dspm_run_id)
         return
@@ -145,4 +148,36 @@ async def stream_dspm(socket: WebSocket, run_id: UUID):
             except TimeoutError:
                 pass
     except (WebSocketDisconnect, EngineError, ValueError):
+        return
+
+
+async def stream_llm(socket: WebSocket, identifier: UUID):
+    layer = socket.app.state.llm
+    invocation = layer.cache.get("invocation", identifier)
+    if not invocation:
+        await socket.close(code=1008)
+        return
+    run_id = UUID(invocation["run_id"])
+    directory = run_directory(layer.workspace, run_id)
+    offset = 0
+    try:
+        while True:
+            events, offset = await run_in_threadpool(read_events, directory / "events.jsonl", offset)
+            for event in events:
+                info = event.get("tool_result")
+                if event["operation"].startswith("llm.") and isinstance(info, dict) and info.get("invocation_id") == str(identifier):
+                    await socket.send_json({"type": event["operation"], "run_id": str(run_id),
+                                            "timestamp": event["timestamp"], **info})
+                    if event["operation"] == "llm.request.completed":
+                        await socket.close()
+                        return
+            if len(events) == 100:
+                continue
+            try:
+                message = await asyncio.wait_for(socket.receive(), timeout=0.3)
+                if message["type"] == "websocket.disconnect":
+                    return
+            except TimeoutError:
+                continue
+    except WebSocketDisconnect:
         return

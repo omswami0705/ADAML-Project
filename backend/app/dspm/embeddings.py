@@ -24,9 +24,10 @@ def cosine(left, right):
 
 
 class Embeddings:
-    def __init__(self, root: Path, client=None):
+    def __init__(self, root: Path, client=None, keep_alive="30s"):
         self.cache = Cache(root.resolve() / "embeddings.sqlite3", 0)
         self.client = client if client is not None else Client(host="http://127.0.0.1:11434", timeout=30, trust_env=False)
+        self.keep_alive = keep_alive
         self.identity = None
         self.available = False
         self.error = None
@@ -76,7 +77,7 @@ class Embeddings:
         failure = None
         for attempt in range(2):
             try:
-                response = self.client.embed(MODEL, input=batch, truncate=False, keep_alive="30s")
+                response = self.client.embed(MODEL, input=batch, truncate=False, keep_alive=self.keep_alive)
                 if len(response.embeddings) != len(batch):
                     raise ValueError("Ollama returned an unexpected embedding count.")
                 rows = []

@@ -50,6 +50,21 @@ class DatasetWorkflow(BaseModel):
     ready: bool = False
 
 
+class IntelligenceState(BaseModel):
+    original_prompt: str | None = None
+    structured_requirements: dict[str, JsonValue] | None = None
+    confirmed_requirements: dict[str, JsonValue] | None = None
+    assumptions: list[str] = Field(default_factory=list)
+    pending_questions: list[dict[str, JsonValue]] = Field(default_factory=list)
+    answers: dict[str, JsonValue] = Field(default_factory=dict)
+    resource_profile: dict[str, JsonValue] | None = None
+    model_recommendations: list[dict[str, JsonValue]] = Field(default_factory=list)
+    evaluation_results: dict[str, JsonValue] | None = None
+    invocation_ids: list[UUID] = Field(default_factory=list)
+    tool_invocation_ids: list[UUID] = Field(default_factory=list)
+    generated_code_references: list[str] = Field(default_factory=list)
+
+
 class ProjectState(BaseModel):
     project_id: UUID = Field(default_factory=uuid4)
     run_id: UUID = Field(default_factory=uuid4)
@@ -57,3 +72,4 @@ class ProjectState(BaseModel):
     requirements: Requirements | None = None
     dataset: DatasetRef | None = None
     dataset_workflow: DatasetWorkflow | None = None
+    intelligence: IntelligenceState | None = None
