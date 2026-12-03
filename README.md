@@ -58,3 +58,15 @@ Run the Windows launcher, then upload a CSV from Dataset Workspace or send a CSV
 ```
 
 See the [dataset engine guide](docs/DATASET_ENGINE.md), [provider setup](docs/DATASET_PROVIDERS.md), and [Dataset API reference](docs/DATASET_API_REFERENCE.md).
+
+## Prepare and inspect DSPM data
+
+With the Phase 4 dependencies installed, start local Ollama if you want to compute new embeddings. Use the already installed `nomic-embed-text:latest` tag. Run:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.app.dspm prepare
+Invoke-Item .\workspace\dspm\reports\DSPM_Data_Preparation_Report.html
+.\.venv\Scripts\python.exe -m pytest -q backend/tests/test_dspm.py
+```
+
+The preparation command writes label worksheets under `workspace/dspm/annotations`. See the [dataset guide](docs/DSPM_TRAINING_DATASET.md), [review rubric](docs/DSPM_LABELING_GUIDELINES.md), and [faculty demo](docs/DSPM_FACULTY_DEMONSTRATION.md).

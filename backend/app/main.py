@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .api.ml import router as ml_router
 from .api.datasets import router as dataset_router
+from .api.dspm import router as dspm_router
 from .api.status import router as status_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
@@ -35,9 +36,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await run_in_threadpool(app.state.ml.close)
 
     app = FastAPI(title="ADAML", version="0.2.0", lifespan=lifespan)
+    app.state.dspm_root = config.workspace_path.resolve() / "dspm"
     app.include_router(status_router)
     app.include_router(ml_router)
     app.include_router(dataset_router)
+    app.include_router(dspm_router)
 
     @app.exception_handler(DatasetError)
     async def dataset_error(_request: Request, error: DatasetError):
@@ -47,7 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def protect_local_routes(request: Request, call_next):
         same_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if request.url.path.startswith(("/api/ml/", "/api/datasets/")) and (
+        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/")) and (
             request.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
             request.headers.get("origin") not in (None, "file://", same_origin)
         ):

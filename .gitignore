@@ -8,6 +8,7 @@ credentials.json
 kaggle.json
 .kaggle/
 .dataset-cache.sqlite3*
+/workspace/dspm/
 *.pem
 *.key
 __pycache__/
