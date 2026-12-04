@@ -1,12 +1,15 @@
 """Serve desktop health and stream a requested ADAML run's observable progress via WebSocket."""
 import asyncio
 import json
+from contextlib import closing
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
+from ..dspm.model_registry import versions
 from ..ml_engine.config import EngineError
 from ..ml_engine.jobs import run_directory
 
@@ -16,6 +19,49 @@ router = APIRouter()
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"service": "adaml", "status": "ok"}
+
+
+@router.get("/api/health/readiness")
+def readiness(request: Request):
+    """Check critical workspace services without contacting optional providers."""
+    state = request.app.state
+    database = False
+    try:
+        with closing(state.observations.connect()) as connection:
+            database = connection.execute("SELECT 1").fetchone() == (1,)
+    except Exception:
+        pass
+    checks = {
+        "database": database,
+        "workspace": state.config.workspace_path.is_dir(),
+        "ml_engine": hasattr(state, "ml"),
+    }
+    return JSONResponse(
+        {"service": "adaml", "version": request.app.version, "desktop_api": 1, "checks": checks},
+        status_code=200 if all(checks.values()) else 503,
+    )
+
+
+@router.get("/api/health/dependencies")
+async def dependencies(request: Request):
+    """Describe configuration and optional services without returning credentials."""
+    state = request.app.state
+    config = state.config
+    llm, providers, models = await asyncio.gather(
+        state.llm.inventory(), state.datasets.provider_status(),
+        run_in_threadpool(versions, state.dspm_root), return_exceptions=True,
+    )
+    return {
+        "workspace": str(config.workspace_path.resolve()),
+        "trace_retention_days": config.llm_trace_days,
+        "dataset_upload_limit_mb": config.dataset_max_file_mb,
+        "ollama": llm if isinstance(llm, dict) else {"available": False, "models": []},
+        "providers": providers if isinstance(providers, list) else [],
+        "dspm_models": [
+            {name: model.get(name) for name in ("model_id", "readiness", "feature_schema_version", "algorithm")}
+            for model in (models if isinstance(models, list) else [])
+        ],
+    }
 
 
 def read_events(path: Path, offset: int):
@@ -233,7 +279,7 @@ async def stream_inspection(socket: WebSocket, identifier: UUID, after: int):
                 after = row["sequence_number"]
             if len(rows) == 100:
                 continue
-            if status["status"] not in {"created", "running"}:
+            if status["status"] in {"completed", "cancelled"}:
                 await socket.send_json({"type": "inspection.status", **status, "sequence": after})
                 await socket.close()
                 return

@@ -12,13 +12,27 @@ export function Conversation({ snapshot, busy, error, start, action }: {
   const [notice, setNotice] = useState("");
   const end = useRef<HTMLDivElement>(null);
   const status = snapshot?.overview.status;
-  const event = snapshot?.timeline.find(entry => entry.event_type === "workflow.run.created") ?? snapshot?.timeline[0];
+  const event = snapshot?.timeline.find(entry => entry.event_type === "workflow.created") ?? snapshot?.timeline[0];
   const messages = snapshot ? [
     { role: "You", text: snapshot.overview.prompt, time: event?.timestamp },
     ...(snapshot.state.data.requirements ? [{
       role: "Requirement agent", text: snapshot.state.data.requirements.project_title ?? "Requirements recorded",
-      time: snapshot.timeline.find(entry => entry.agent_id === "requirements" && entry.event_type.endsWith(".completed"))?.timestamp,
+      time: snapshot.timeline.find(entry => entry.agent_id === "requirements" && entry.event_type.endsWith(".finished"))?.timestamp,
     }] : []),
+    ...(snapshot.state.interactions ?? []).flatMap(interaction => {
+      const answer = interaction.response;
+      const answered = snapshot.timeline.find(item => item.event_type === "workflow.interaction.answered" && item.payload?.interaction_id === interaction.id);
+      return [
+        { role: "Agent question", text: interaction.question, time: answered?.timestamp },
+        ...(answer ? [{ role: "Your decision", text: [
+          answer.approved ? "Approved" : "Declined",
+          typeof answer.problem_type === "string" ? label(answer.problem_type) : null,
+          typeof answer.target === "string" ? "Target " + answer.target : null,
+          answer.search ? "Search dataset providers" : null,
+          answer.synthetic ? "Use synthetic data" : null,
+        ].filter(Boolean).join(" · "), time: answered?.timestamp }] : []),
+      ];
+    }),
     ...(snapshot.state.pending ? [{ role: "Agent question", text: snapshot.state.pending.question, time: snapshot.timeline.at(-1)?.timestamp }] : []),
     ...(!active(status) && status ? [{ role: "Workflow", text: snapshot.overview.error || "Run " + label(status) + ".", time: snapshot.timeline.at(-1)?.timestamp }] : []),
   ] : [];
@@ -35,7 +49,7 @@ export function Conversation({ snapshot, busy, error, start, action }: {
         <p>Describe what you want to learn or predict. The agents will help you define the task and find data.</p>
         <button className="button compact" onClick={() => setDraft("Build a classification model for Iris species using a public dataset.")}>Try an Iris project</button>
       </div>}
-      {messages.map(({ role, text, time }) => <article className="chat-message surface" key={role}>
+      {messages.map(({ role, text, time }, index) => <article className="chat-message surface" key={role + index}>
         <div className="row-between"><strong>{role}</strong><button type="button" className="icon-button" aria-label={"Copy " + role + " message"}
           onClick={() => void navigator.clipboard.writeText(text).then(() => setNotice("Message copied."), () => setNotice("Clipboard unavailable."))}><Copy size={14} /></button></div>
         {time && <time className="muted" dateTime={time}>{new Date(time).toLocaleString()}</time>}

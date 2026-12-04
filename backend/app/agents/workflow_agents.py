@@ -6,6 +6,7 @@ from time import monotonic
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
+from ollama import Client
 from jinja2 import Environment, StrictUndefined
 from pydantic import BaseModel, Field, JsonValue
 
@@ -148,7 +149,8 @@ class Agents:
                                 answer.candidate_id, Download(search_id=search_id, member=answer.member))
             except DatasetError as error:
                 return pause(AgentName.DATASET, "acquisition", str(error),
-                             [{"member": name, "candidate_id": str(answer.candidate_id)} for name in error.details.get("files", [])])
+                                                          [{"member": name, "candidate_id": str(answer.candidate_id)} for name in error.details.get("files", [])]
+                             or [{"candidate_id": row["id"], "name": row["metadata"]["name"]} for row in options])
             identifier = result["id"]
             target = target or result["metadata"].get("target_column")
         elif answer and answer.synthetic:
@@ -208,7 +210,8 @@ class Agents:
             if state.input.dspm_model_id:
                 raise EngineError(str(error)) from error
         items = [catalog_record(Metadata.model_validate(row["metadata"]), utc()) for row in options]
-        vectors = Embeddings(self.workspace / "llm", keep_alive=0).encode(
+        client = Client(host=self.app.state.llm.host, timeout=30, trust_env=False)
+        vectors = Embeddings(self.workspace / "llm", client=client, keep_alive=0).encode(
             [embedding_text(problem=problem), *(embedding_text(metadata=item.metadata) for item in items)])
         for row, item in zip(options, items, strict=True):
             values, evidence, compatibility = calculate(problem, item, vectors)

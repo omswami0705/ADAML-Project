@@ -1,12 +1,13 @@
 /** Types the restricted Electron preload surface consumed by the React shell. */
 interface Window {
   adaml?: {
+    startup(retry?: boolean): Promise<{ stage: string; error: string; logs: string; readiness?: { checks: Record<string, boolean> } }>;
     health(): Promise<boolean>;
     socketUrl(): Promise<string>;
     inspectRuns(): Promise<{ run_id: string; status: string }[]>;
     inspectRun(id: string): Promise<unknown>;
     workflow(operation: string, id?: string, payload?: unknown, interaction?: string): Promise<unknown>;
-    uploadCsv(name: string, content: ArrayBuffer): Promise<{ dataset: DatasetRecord; profile: DatasetProfile }>;
+    uploadCsv(file: File): Promise<{ dataset: DatasetRecord; profile: DatasetProfile }>;
     confirmCsv(id: string, task: string, target: string | null): Promise<DatasetRecord>;
   };
 }

@@ -11,6 +11,7 @@ from ..schemas.project import ProblemType
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1, max_length=3000)
+    project_id: UUID | None = None
     problem_type: ProblemType | None = None
     target: str | None = Field(None, max_length=200)
     dataset_id: UUID | None = None

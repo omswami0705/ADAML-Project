@@ -1,5 +1,6 @@
 /** Presents a separate read-only ADAML console with live trace refresh and recorded replay. */
 import { useEffect, useState } from "react";
+import { useWorkflow } from "../hooks/useWorkflow";
 
 const views = [
   ["overview", "Workflow overview"], ["communications", "Agent communication"], ["agents", "Agent inspector"],
@@ -30,11 +31,12 @@ function Communication({ links }: { links: Link[] }) {
   </svg></div>;
 }
 
-export function DeveloperConsole({ close, initialRun = "", replay = false }: { close: () => void; initialRun?: string; replay?: boolean }) {
+export function DeveloperConsole({ close, initialRun = "", replay = false, shared }: { close: () => void; initialRun?: string; replay?: boolean; shared?: unknown }) {
   const [runs, setRuns] = useState<Run[]>([]);
   const [run, setRun] = useState(initialRun);
   const [view, setView] = useState<View>(replay ? "replay" : "overview");
-  const [data, setData] = useState<Snapshot>({});
+  const evidence = useWorkflow(run === initialRun ? "" : run);
+  const data = ((run === initialRun ? shared : evidence.snapshot) ?? {}) as Snapshot;
   const [fault, setFault] = useState("");
   const [step, setStep] = useState(0);
 
@@ -51,67 +53,7 @@ export function DeveloperConsole({ close, initialRun = "", replay = false }: { c
 
   useEffect(() => { void refreshRuns(); }, []);
 
-  useEffect(() => {
-    if (!run || !window.adaml) return;
-    const bridge = window.adaml;
-    let disposed = false;
-    let terminal = false;
-    let cursor = 0;
-    let socket: WebSocket | undefined;
-    let reconnect: number | undefined;
-    let update: number | undefined;
-    setData({});
-    setStep(0);
-
-    const fetchEvidence = async () => {
-      try {
-        const result = await bridge.inspectRun(run);
-        if (!disposed) {
-          setData(result as Snapshot);
-          setFault("");
-        }
-      } catch {
-        if (!disposed) setFault("The selected workflow evidence is unavailable.");
-      }
-    };
-    const connect = async () => {
-      try {
-        const address = new URL(await bridge.socketUrl());
-        if (disposed) return;
-        address.searchParams.set("inspection_run_id", run);
-        address.searchParams.set("after", String(cursor));
-        socket = new WebSocket(address);
-        socket.onmessage = ({ data: message }) => {
-          try {
-            const event = JSON.parse(message);
-            if (event.type === "inspection.event") {
-              cursor = Math.max(cursor, Number(event.sequence_number));
-              window.clearTimeout(update);
-              update = window.setTimeout(fetchEvidence, 250);
-            } else if (event.type === "inspection.status") {
-              terminal = ["completed", "cancelled", "failed"].includes(event.status);
-              void fetchEvidence();
-            }
-          } catch {
-            if (!disposed) setFault("An inspection event could not be read.");
-          }
-        };
-        socket.onclose = () => {
-          if (!disposed && !terminal) reconnect = window.setTimeout(connect, 2500);
-        };
-      } catch {
-        if (!disposed) reconnect = window.setTimeout(connect, 2500);
-      }
-    };
-    void fetchEvidence();
-    void connect();
-    return () => {
-      disposed = true;
-      window.clearTimeout(reconnect);
-      window.clearTimeout(update);
-      socket?.close();
-    };
-  }, [run]);
+  useEffect(() => { setStep(0); }, [run]);
 
   const frames = data.timeline ?? [];
   const current = view === "replay" ? frames[step] : data[view];
@@ -129,7 +71,7 @@ export function DeveloperConsole({ close, initialRun = "", replay = false }: { c
       </label>
       <button className="rounded border border-slate-600 px-3 py-2" onClick={() => void refreshRuns()}>Refresh runs</button>
     </div>
-    {fault && <p className="text-red-300" role="alert">{fault}</p>}
+    {(fault || evidence.error) && <p role="alert">{fault || evidence.error}</p>}
     <nav className="flex flex-wrap gap-2" aria-label="Inspection views">
       {views.map(([id, label]) => <button key={id} aria-current={view === id ? "page" : undefined}
         className={`rounded border px-3 py-2 text-sm ${view === id ? "border-blue-400 bg-blue-950" : "border-slate-700"}`}

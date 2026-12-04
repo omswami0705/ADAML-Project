@@ -13,7 +13,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
 ```
 
-The startup script builds the renderer, starts FastAPI, waits for its health response, and launches Electron. Closing Electron stops the backend started by the script. The title bar shows REST and WebSocket connectivity separately.
+The startup script builds the renderer and launches Electron. Electron connects to a compatible loopback FastAPI instance or starts one using the project virtual environment. Closing Electron stops the process it started. Use the startup screen to retry a failed launch and inspect technical logs. The bottom status bar shows REST and WebSocket connectivity.
 
 Copy `.env.example` to `.env` to configure the port or workspace. OS environment variables take precedence. The default API is `http://127.0.0.1:8765`, with `GET /health` and `WS /ws`. The WebSocket sends `{"type":"connection_status","status":"connected"}` upon connection. Run the following independently from the root:
 
@@ -35,7 +35,11 @@ The inventory command checks the three approved tags through local Ollama. It re
 - `scripts` contains Windows setup and launch commands.
 - `docs` contains the [PRD](docs/PRD.md), [architecture](docs/ARCHITECTURE.md), [agent contracts](docs/AGENT_CONTRACTS.md), [DSPM design](docs/DSPM_DESIGN.md), and [roadmap](docs/DEVELOPMENT_ROADMAP.md).
 
-The Dataset Workspace supports CSV upload, preview, validation and confirmation. Dataset discovery and acquisition are available through the local API. Conversation execution, agent scheduling, and DSPM scoring remain future capabilities.
+Use **New project**, then enter a goal in **Conversation**. Upload a CSV in **Dataset workspace**, or enable public dataset search in **Settings**. Confirm the problem type and target in **Live agent activity**, review the dataset or choose a recommendation, and approve preprocessing and CPU training. Open **History** to restore a project, **Developer Console** to inspect evidence or replay a run, and **Faculty mode** to present recorded results.
+
+Start Ollama for local intelligence. The approved tags are `qwen3:1.7b`, `qwen2.5-coder:3b`, and `nomic-embed-text:latest`. Check them with `ollama list`. ADAML reports missing optional services and leaves model installation to the developer. OpenML supports public discovery without credentials. Kaggle uses standard local credentials. Configure it only if needed. When the local DSPM registry has only experimental models, enable the explicit experimental option in Settings to use one for discovery.
+
+See the [integration guide](docs/INTEGRATION_ARCHITECTURE.md), [desktop test guide](docs/END_TO_END_TESTING.md), and [troubleshooting](docs/INTEGRATION_TROUBLESHOOTING.md).
 
 ## Run the ML engine independently
 

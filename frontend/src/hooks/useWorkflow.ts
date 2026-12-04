@@ -19,6 +19,7 @@ export function useWorkflow(run: string) {
     let retry: number | undefined;
     let debounce: number | undefined;
     let terminal = false;
+    let backoff = 500;
     async function load() {
       if (disposed) return;
       if (pending) { updateAgain = true; return; }
@@ -46,7 +47,13 @@ export function useWorkflow(run: string) {
         socket.onmessage = ({ data }) => {
           try {
             const event = JSON.parse(data) as Event & { type: string };
-            if (event.type === "inspection.event") cursor = Math.max(cursor, event.sequence_number);
+            if (event.run_id !== run) return;
+            if (event.type === "inspection.event") {
+              if (!Number.isSafeInteger(event.sequence_number) || event.sequence_number <= cursor) return;
+              if (event.sequence_number !== cursor + 1) { socket?.close(); void load(); return; }
+              cursor = event.sequence_number;
+              backoff = 500;
+            }
             if (event.type === "inspection.event" || event.type === "inspection.status") {
               window.clearTimeout(debounce);
               debounce = window.setTimeout(load, 180);
@@ -55,9 +62,9 @@ export function useWorkflow(run: string) {
             if (!disposed) setError("An activity event could not be read.");
           }
         };
-        socket.onclose = () => { if (!disposed && !terminal) retry = window.setTimeout(connect, 3000); };
+        socket.onclose = () => { if (!disposed && !terminal) { retry = window.setTimeout(connect, backoff); backoff = Math.min(10000, backoff * 2); } };
       } catch {
-        if (!disposed && !terminal) retry = window.setTimeout(connect, 3000);
+        if (!disposed && !terminal) { retry = window.setTimeout(connect, backoff); backoff = Math.min(10000, backoff * 2); }
       }
     }
     refresh.current = () => void load();

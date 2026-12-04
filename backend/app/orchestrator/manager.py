@@ -1,6 +1,7 @@
 """Wire ADAML agents into LangGraph with durable interrupts, status and execution evidence."""
 import asyncio
 import json
+from datetime import datetime, timezone
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -213,16 +214,30 @@ class WorkflowManager:
             self.emit(state, "agent.retrying", agent=AgentName(state.next_node), retries=state.retries)
         return {"run": state.model_dump(mode="json")}
 
+    def create_project(self):
+        identifier = str(uuid4())
+        draft = {"project_id": identifier, "created_at": datetime.now(timezone.utc).isoformat()}
+        self.cache.put("project", identifier, draft)
+        return draft
+
     def start(self, payload):
+        project = self.cache.get("project", payload.project_id) if payload.project_id else self.create_project()
+        if not project:
+            raise WorkflowError("Project was not found.", 404)
+        if project.get("run_id"):
+            return self.status(UUID(project["run_id"]))
         identifier = uuid4()
-        state = Run(project_id=uuid4(), run_id=identifier, input=payload)
-        self.cache.put("run", identifier, {"run_id": str(identifier), "project_id": str(state.project_id), "status": "created"})
+        state = Run(project_id=UUID(project["project_id"]), run_id=identifier, input=payload)
+        self.cache.put("run", identifier, {"run_id": str(identifier), "project_id": str(state.project_id),
+                       "status": "created", "created_at": project["created_at"], "prompt": public(payload.prompt)})
+        self.cache.put("project", state.project_id, {**project, "run_id": str(identifier)})
+        self.emit(state, "created")
         self.launch(identifier, {"run": state.model_dump(mode="json")})
         return self.cache.get("run", identifier)
 
     def update(self, identifier, status, **data):
-        self.cache.put("run", identifier, {**self.cache.get("run", identifier), "status": status, **data})
-
+        self.cache.put("run", identifier, {**self.cache.get("run", identifier), "status": status,
+                       "updated_at": datetime.now(timezone.utc).isoformat(), **data})
     def launch(self, identifier, payload):
         if identifier in self.tasks:
             raise WorkflowError("This workflow is already running.")

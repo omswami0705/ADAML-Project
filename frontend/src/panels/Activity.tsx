@@ -31,6 +31,12 @@ export function CandidateCard({ candidate, choose, disabled }: { candidate: Cand
     {(metadata.description || metadata.source_url) && <details><summary>Source and description</summary>
       {metadata.description && <p>{metadata.description}</p>}{metadata.source_url && <p className="break-all muted">{metadata.source_url}</p>}
     </details>}
+    {candidate.feature_values && <details><summary>Feature values and provenance</summary>
+      <pre>{JSON.stringify({ values: candidate.feature_values, provenance: candidate.feature_evidence }, null, 2)}</pre>
+    </details>}
+    {open && prediction && <details><summary>Recorded prediction and SHAP values</summary>
+      <pre>{JSON.stringify(prediction, null, 2)}</pre>
+    </details>}
     {values.length > 0 && <button className="button compact" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? "Hide SHAP explanation" : "Explain suitability"}
     </button>}
@@ -78,10 +84,11 @@ export function Question({ pending, dataset, busy, submit, candidate }: {
         {(dataset || targets.length > 0) && <button className="button" disabled={busy || (!!targets.length && !target)}
           onClick={() => submit({ approved: true, dataset_id: dataset?.id ?? targets[0]?.dataset_id, ...(target ? { target } : {}) })}>Use CSV</button>}
         {!choices.length && <button className="button" disabled={busy} onClick={() => submit({ approved: true, search: true })}>Search providers</button>}
-        {pending.kind === "acquisition" && !choices.length && <button className="button" disabled={busy}
+        {!choices.length && <button className="button" disabled={busy}
           onClick={() => submit({ approved: true, synthetic: true })}>Approve synthetic demo data</button>}
       </div>
     </>}
+    {pending.options.flatMap(option => Array.isArray(option.issues) ? option.issues.map(String) : []).map(issue => <p role="alert" key={issue}>{issue}</p>)}
     {pending.kind === "preprocessing" && <>
       <label className="check"><input type="checkbox" checked={dedupe} onChange={event => setDedupe(event.target.checked)} /> Remove exact duplicates before fitting</label>
       <button className="button primary" disabled={busy} onClick={() => submit({ approved: true, preprocessing: { drop_duplicates: dedupe } })}>Confirm preprocessing</button>
@@ -90,6 +97,15 @@ export function Question({ pending, dataset, busy, submit, candidate }: {
     {pending.kind === "resources" && <button className="button" disabled={busy} onClick={() => submit({ approved: true })}>Check resources again</button>}
     <button className="button compact" disabled={busy} onClick={() => submit({ approved: false })}>Decline and stop</button>
   </section>;
+}
+
+function plotSeries(value: unknown, mode: "lines" | "markers") {
+  const records = Array.isArray(value) ? value : value ? [value] : [];
+  return records.flatMap((record: { name?: string; x?: unknown; y?: unknown }) => {
+    if (!Array.isArray(record.x) || !Array.isArray(record.y) || !record.x.length || record.x.length !== record.y.length ||
+      !record.x.every(Number.isFinite) || !record.y.every(Number.isFinite)) return [];
+    return [{ name: record.name, x: record.x as number[], y: record.y as number[], mode }];
+  });
 }
 
 export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
@@ -103,6 +119,13 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
   const models = state?.data.models;
   const candidates = snapshot?.dspm?.candidates ?? state?.data.dataset_candidates ?? [];
   const metrics = metricValues(snapshot?.training?.["evaluation_report.json"]?.metrics);
+  const visuals = snapshot?.training?.["visualizations.json"];
+  const plots = [
+    ["ROC curves", plotSeries(visuals?.roc, "lines")],
+    ["Actual versus predicted", plotSeries(visuals?.actual_vs_predicted, "markers")],
+    ["Cluster projection", plotSeries(visuals?.projection, "markers")],
+  ] as const;
+  const rawMatrix = visuals?.confusion_matrix as { x?: string[]; y?: string[]; z?: number[][] } | undefined;
   const comparisons = snapshot?.training?.["model_comparison.json"];
   const activeEvents = snapshot?.timeline ?? [];
   const latest = activeEvents.filter(event => event.event_type.startsWith("workflow.agent.")).at(-1);
@@ -125,10 +148,13 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
       {!faculty && state?.pending && <Question key={state.pending.id} pending={state.pending} dataset={dataset} busy={busy} submit={submit} candidate={candidate} />}
       {requirements && <section className="surface"><h3><ListChecks size={16} /> Requirements</h3>
         <p>{requirements.project_title}</p><p className="muted">{requirements.problem_type && label(requirements.problem_type)} · Target {requirements.target_column ?? "pending or not applicable"}</p>
+        {requirements.problem_statement && <p>{requirements.problem_statement}</p>}
+        {requirements.domain && <p>Domain {requirements.domain}</p>}
+        {!!requirements.expected_features?.length && <p>Expected features {requirements.expected_features.join(", ")}</p>}
         {!!requirements.assumptions?.length && <details><summary>Recorded assumptions</summary><ul>{requirements.assumptions.map(item => <li key={item}>{item}</li>)}</ul></details>}
       </section>}
       {resources && <section className="surface"><h3><Cpu size={16} /> Local resources</h3><dl className="metrics-grid">
-        <div><dt>CPU cores</dt><dd>{resources.logical_cores}</dd></div><div><dt>Available RAM</dt><dd>{(resources.available_ram_bytes / 2**30).toFixed(1)} GiB</dd></div>
+        <div><dt>CPU cores</dt><dd>{resources.logical_cores}</dd></div><div><dt>Available RAM</dt><dd>{(resources.available_ram_bytes / 2**30).toFixed(1)} GiB</dd></div><div><dt>Total RAM</dt><dd>{(resources.total_ram_bytes / 2**30).toFixed(1)} GiB</dd></div>
         <div><dt>Free disk</dt><dd>{(resources.available_storage_bytes / 2**30).toFixed(1)} GiB</dd></div><div><dt>Worker threads</dt><dd>{resources.threads}</dd></div>
       </dl></section>}
       {!!snapshot.dspm?.providers?.length && <section className="surface"><h3>Dataset search</h3><p>{snapshot.dspm.providers.map(item => `${item.provider} · ${item.status}`).join(" / ")}</p></section>}
@@ -148,11 +174,27 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
           {model.estimated_cost && <small>Estimated cost {model.estimated_cost}</small>}</li>)}</ul>
         {comparisons && <details><summary>Recorded model comparisons</summary><pre>{JSON.stringify(comparisons, null, 2)}</pre></details>}
       </section>}
+      {snapshot.training_job && <section className="surface"><h3>Local training</h3>
+        <p role="status">Worker {label(snapshot.training_job.status)}</p>
+        {snapshot.training_job.status === "running" && <progress aria-label="Local CPU training in progress" />}
+        {snapshot.training_job.error && <p role="alert">{snapshot.training_job.error}</p>}
+      </section>}
       {!!metrics.length && <section className="surface"><h3>Evaluation{state?.data.selected_model ? ` · ${label(state.data.selected_model.algorithm)}` : ""}</h3>
         <p className="muted">Split {String(snapshot.training?.["evaluation_report.json"]?.split ?? "unknown")}</p>
         <dl className="metrics-grid">{metrics.slice(0, 12).map(([key, value]) => <div key={key}><dt>{label(key)}</dt><dd>{value.toFixed(4)}</dd></div>)}</dl>
         <button className="button compact" onClick={() => setChart(chart === "evaluation" ? "" : "evaluation")}>Evaluation chart</button>
         {chart === "evaluation" && <Suspense fallback={<p>Loading chart…</p>}><Chart title="Recorded evaluation metrics (original units)" names={metrics.map(item => label(item[0]))} values={metrics.map(item => item[1])} /></Suspense>}
+        {plots.filter(([, series]) => series.length).map(([title, series]) => <div key={title}>
+          <button className="button compact" onClick={() => setChart(chart === title ? "" : title)}>{title}</button>
+          {chart === title && <Suspense fallback={<p>Loading chart…</p>}><Chart title={title} series={series} /></Suspense>}
+        </div>)}
+        {rawMatrix?.x && rawMatrix.y && rawMatrix.z && <details><summary>Confusion matrix</summary>
+          <div className="overflow-auto"><table><caption>Actual classes by row and predicted classes by column</caption>
+            <thead><tr><th scope="col">Class</th>{rawMatrix.x.map(name => <th scope="col" key={name}>{name}</th>)}</tr></thead>
+            <tbody>{rawMatrix.z.map((row, index) => <tr key={index}><th scope="row">{rawMatrix.y?.[index]}</th>
+              {row.map((count, cell) => <td key={cell} data-count={count}>{count}</td>)}</tr>)}</tbody>
+          </table></div>
+        </details>}
         <details><summary>Full evaluation evidence</summary><pre>{JSON.stringify(snapshot.training?.["evaluation_report.json"], null, 2)}</pre></details>
       </section>}
       {state?.data.development && <section className="surface"><h3>Development artifacts</h3>

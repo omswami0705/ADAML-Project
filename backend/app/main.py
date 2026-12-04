@@ -1,5 +1,8 @@
 """Initialize the local FastAPI service and supervise its ADAML ML worker lifecycle."""
 from contextlib import asynccontextmanager
+import os
+import sys
+from threading import Thread
 
 import httpx
 import uvicorn
@@ -60,6 +63,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await run_in_threadpool(app.state.ml.close)
 
     app = FastAPI(title="ADAML", version="0.2.0", lifespan=lifespan)
+    app.state.config = config
     app.state.dspm_root = config.workspace_path.resolve() / "dspm"
     app.include_router(status_router)
     app.include_router(ml_router)
@@ -88,7 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def protect_local_routes(request: Request, call_next):
         same_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/", "/api/workflows", "/api/inspection")) and (
+        if request.url.path.startswith(("/api/health", "/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/", "/api/workflows", "/api/inspection")) and (
             request.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
             request.headers.get("origin") not in (None, "file://", same_origin)
         ):
@@ -105,7 +109,14 @@ app = create_app()
 
 
 def main() -> None:
-    uvicorn.run(app, host="127.0.0.1", port=Settings().port)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=Settings().port))
+    if os.environ.get("ADAML_DESKTOP_CHILD") == "1":
+        def monitor_parent():
+            os.read(sys.stdin.fileno(), 1)
+            server.should_exit = True
+
+        Thread(target=monitor_parent, daemon=True).start()
+    server.run()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 /** Displays real CSV uploads, bounded profile previews and dataset confirmation in ADAML. */
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { workflow } from "../services/workflows";
 
 const tasks = {
   binary_classification: "Binary classification",
@@ -8,7 +9,7 @@ const tasks = {
   clustering: "Clustering",
 };
 
-export function DatasetWorkspace({ onDataset }: { onDataset: (dataset: DatasetRecord) => void }) {
+export function DatasetWorkspace({ onDataset, run, selected, validated }: { onDataset: (dataset: DatasetRecord) => void; run: string; selected?: string; validated: boolean }) {
   const [data, setData] = useState<{ dataset: DatasetRecord; profile: DatasetProfile }>();
   const [column, setColumn] = useState("");
   const [task, setTask] = useState("");
@@ -16,13 +17,23 @@ export function DatasetWorkspace({ onDataset }: { onDataset: (dataset: DatasetRe
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    if (!run || !selected) return;
+    let current = true;
+    void workflow<{ dataset: DatasetRecord; profile: DatasetProfile } | null>("dataset", run)
+      .then(result => { if (current && result) setData(result); }, failure => {
+        if (current) setError(failure.message);
+      });
+    return () => { current = false; };
+  }, [run, selected, validated]);
+
   async function upload(file: File) {
     setBusy(true);
     setError("");
     try {
       if (file.size > 64 * 1024 * 1024) throw new Error("Choose a CSV up to 64 MiB.");
       if (!window.adaml) throw new Error("Open ADAML to upload a file.");
-      const result = await window.adaml.uploadCsv(file.name, await file.arrayBuffer());
+      const result = await window.adaml.uploadCsv(file);
       setData(result);
       setTask(""); setColumn("");
       setTarget("");
@@ -50,7 +61,11 @@ export function DatasetWorkspace({ onDataset }: { onDataset: (dataset: DatasetRe
   }
 
   return (
-    <div className="min-w-0 space-y-3 p-4 text-sm">
+        <div className="min-w-0 space-y-3 p-4 text-sm" onDragOver={event => event.preventDefault()} onDrop={event => {
+      event.preventDefault();
+      const file = event.dataTransfer.files[0];
+      if (file && !busy) void upload(file);
+    }}>
       <label className="block">
         <span className="block pb-2">Upload CSV</span>
         <input className="w-full" type="file" accept=".csv,text/csv" disabled={busy} onChange={(event) => {

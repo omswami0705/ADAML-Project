@@ -11,6 +11,11 @@ from ..orchestrator.state import Answer, Input
 router = APIRouter(prefix="/api/workflows")
 
 
+@router.post("/projects", status_code=201)
+async def create_project(request: Request):
+    return request.app.state.workflows.create_project()
+
+
 @router.post("/start", status_code=202)
 async def start(payload: Input, request: Request):
     return request.app.state.workflows.start(payload)
@@ -36,6 +41,19 @@ def status(run_id: UUID, request: Request):
 @router.get("/{run_id}/state")
 async def state(run_id: UUID, request: Request):
     return await request.app.state.workflows.state(run_id)
+
+
+@router.get("/{run_id}/dataset")
+async def selected_dataset(run_id: UUID, request: Request):
+    current = await state(run_id, request)
+    selected = current.data.get("dataset", {}).get("id") or current.data.get("requirements", {}).get("dataset_id")
+    if not selected:
+        return None
+    engine = request.app.state.datasets
+    dataset_id = UUID(selected)
+    dataset = engine.record(dataset_id)
+    fields = ("id", "run_id", "ready", "metadata", "validation")
+    return {"dataset": {name: dataset[name] for name in fields}, "profile": engine.read_report(dataset_id, "profile")}
 
 
 @router.get("/{run_id}/interactions")

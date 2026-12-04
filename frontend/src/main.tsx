@@ -1,6 +1,6 @@
 /** Mounts the desktop shell and coordinates local preferences with persisted backend runs. */
 import { createRoot } from "react-dom/client";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { History, LayoutDashboard, Plus, Settings2, Terminal, GraduationCap, Workflow } from "lucide-react";
 import { useConnection } from "./hooks/useConnection";
 import { useWorkflow } from "./hooks/useWorkflow";
@@ -9,10 +9,11 @@ import { Conversation } from "./panels/Conversation";
 import { DatasetWorkspace } from "./panels/DatasetWorkspace";
 import { Activity } from "./panels/Activity";
 import { workflow, label, active, type Evidence, type Run } from "./services/workflows";
+import { Startup } from "./panels/Startup";
 import "./styles.css";
 
 const DeveloperConsole = lazy(() => import("./panels/DeveloperConsole").then(module => ({ default: module.DeveloperConsole })));
-const defaults = { light: false, search: false, use_llm: false, optimize: false };
+const defaults = { light: false, search: false, use_llm: false, optimize: false, experimental: false };
 type Preferences = typeof defaults;
 type Page = "workspace" | "history" | "faculty" | "developer" | "settings";
 const navigation = [
@@ -66,25 +67,39 @@ function HistoryPage({ open }: { open: (id: string, destination?: "developer" | 
 }
 
 function Settings({ preferences, update, resetLayout, api }: { preferences: Preferences; update: (value: Preferences) => void; resetLayout: () => void; api: string }) {
-  const [services, setServices] = useState<{ providers?: { provider: string; status: string }[]; llm?: Evidence }>({});
+  type Services = {
+    workspace?: string;
+    trace_retention_days?: number;
+    dataset_upload_limit_mb?: number;
+    providers?: { provider: string; status: string }[];
+    ollama?: { available: boolean; models: { model: string; installed: boolean }[] };
+    dspm_models?: { model_id: string; readiness: string; algorithm: string }[];
+  };
+  const [services, setServices] = useState<Services>({});
   const [loading, setLoading] = useState(true);
+  const [failure, setFailure] = useState("");
   useEffect(() => {
     let mounted = true;
-    void Promise.allSettled([workflow<NonNullable<typeof services.providers>>("providers"), workflow<Evidence>("llm")]).then(([providers, llm]) => {
-      if (mounted) { setServices({ providers: providers.status === "fulfilled" ? providers.value : undefined, llm: llm.status === "fulfilled" ? llm.value : undefined }); setLoading(false); }
-    });
+    void workflow<Services>("dependencies").then(result => {
+      if (mounted) setServices(result);
+    }, error => {
+      if (mounted) setFailure(error.message);
+    }).finally(() => { if (mounted) setLoading(false); });
     return () => { mounted = false; };
   }, []);
   return <main className="page stack"><h2>Settings</h2>
     <section className="surface stack"><h3>Appearance and workflow defaults</h3>
-      {([["light", "Light theme"], ["search", "Search public dataset providers"], ["use_llm", "Use configured LLM"], ["optimize", "Tune model hyperparameters"]] as const).map(([key, title]) =>
+      {([["light", "Light theme"], ["search", "Search public dataset providers"], ["use_llm", "Use configured LLM"], ["optimize", "Tune model hyperparameters"], ["experimental", "Use the latest compatible experimental DSPM when available"]] as const).map(([key, title]) =>
         <label className="row-between" key={key}>{title}<input type="checkbox" checked={preferences[key]} onChange={event => update({ ...preferences, [key]: event.target.checked })} /></label>)}
     </section>
     <button className="button" onClick={resetLayout}>Reset panel layout</button><section className="surface stack"><h3>Backend services</h3><p>Backend {api.toLowerCase()}</p>
       <p className="muted">Provider credentials and backend resource limits are configured in the backend environment.</p>
-      {loading ? <p role="status">Checking services…</p> : <>
-                <p>Ollama {services.llm?.available ? "connected" : "unavailable"}</p>
-        {Array.isArray(services.llm?.models) && services.llm.models.map((model: { model: string; installed: boolean }) =>
+      {loading ? <p role="status">Checking services…</p> : failure ? <p role="alert">{failure}</p> : <>
+                        <p>Workspace <code>{services.workspace}</code></p>
+        <p>Trace retention {services.trace_retention_days} days · CSV limit {services.dataset_upload_limit_mb} MiB</p>
+        <p>DSPM {services.dspm_models?.length ? services.dspm_models.map(model => model.algorithm + " (" + label(model.readiness) + ")").join(", ") : "no local versions"}</p>
+        <p>Ollama {services.ollama?.available ? "connected" : "unavailable"}</p>
+        {Array.isArray(services.ollama?.models) && services.ollama.models.map((model: { model: string; installed: boolean }) =>
           <div className="row-between" key={model.model}><span>{model.model}</span><span className="status">{model.installed ? "Installed" : "Not installed"}</span></div>)}
         {services.providers?.length ? services.providers.map(provider => <div className="row-between" key={provider.provider}><span>{provider.provider}</span><span className="status">{label(provider.status)}</span></div>) : <p>Dataset provider status unavailable.</p>}
       </>}
@@ -94,6 +109,9 @@ function Settings({ preferences, update, resetLayout, api }: { preferences: Pref
 
 function Desktop() {
   const { api, activity } = useConnection();
+  const [ready, setReady] = useState(false);
+  const onReady = useCallback(() => setReady(true), []);
+  const inFlight = useRef(false);
   const [page, setPage] = useState<Page>("workspace");
   const [replay, setReplay] = useState(false);
   const [preferences, setPreferences] = useState(readPreferences);
@@ -102,6 +120,7 @@ function Desktop() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [project, setProject] = useState(0);
+  const draft = useRef("");
   const [layout, setLayout] = useState(0);
   const { snapshot, error: evidenceError, refresh } = useWorkflow(run);
   useEffect(() => {
@@ -110,29 +129,49 @@ function Desktop() {
   }, [preferences]);
 
   async function start(prompt: string) {
+    if (inFlight.current) return false;
+    inFlight.current = true;
     setError("");
     setBusy(true);
     try {
+      if (!draft.current) draft.current = (await workflow<{ project_id: string }>("createProject")).project_id;
+      const models = preferences.experimental && preferences.search && !dataset
+        ? await workflow<{ model_id: string; readiness: string }[]>("dspm") : [];
+      const experimental = models.find(model => model.readiness !== "reviewed_evaluation");
       const result = await workflow<Run>("start", undefined, {
-        prompt, use_llm: preferences.use_llm, optimize: preferences.optimize, search: preferences.search, dataset_id: dataset?.ready ? dataset.id : null,
+        ...(experimental ? { dspm_model_id: experimental.model_id, allow_experimental_dspm: true } : {}),
+        project_id: draft.current, prompt, use_llm: preferences.use_llm, optimize: preferences.optimize, search: preferences.search, dataset_id: dataset?.id ?? null,
       });
+      draft.current = "";
       setRun(result.run_id);
       return true;
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Could not start the workflow."); return false; }
-    finally { setBusy(false); }
+    finally { inFlight.current = false; setBusy(false); }
   }
   async function action(operation: string, payload?: Evidence) {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setError("");
     setBusy(true);
     try { await workflow(operation, run, payload, snapshot?.state.pending?.id); refresh(); }
     catch (failure) { setError(failure instanceof Error ? failure.message : "The workflow action failed."); }
-    finally { setBusy(false); }
+    finally { inFlight.current = false; setBusy(false); }
   }
-  function newProject() {
+  async function newProject() {
+    if (inFlight.current) return;
     if (active(snapshot?.overview.status) && !window.confirm("Start a new project? Your current workflow remains available in History.")) return;
-    setRun(""); setDataset(undefined); setError(""); setProject(current => current + 1); setPage("workspace");
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      draft.current = (await workflow<{ project_id: string }>("createProject")).project_id;
+      setRun(""); setDataset(undefined); setError(""); setProject(current => current + 1); setPage("workspace");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Project creation failed.");
+      setPage("workspace");
+    } finally { inFlight.current = false; setBusy(false); }
   }
 
+  if (!ready && window.adaml) return <Startup onReady={onReady} />;
   return <>
     <header className="topbar">
       <div className="brand"><span className="brand-mark"><Workflow size={20} /></span><div><h1>ADAML</h1><small>Local ML workbench</small></div></div>
@@ -145,16 +184,16 @@ function Desktop() {
       <div className="workspace-host" hidden={page !== "workspace"}><Workspace key={project} resetToken={layout}>
         <Conversation snapshot={snapshot} busy={busy || (!!run && !snapshot && !evidenceError)} error={error || evidenceError} start={start} action={action} />
         <Activity key={run} snapshot={snapshot} dataset={dataset} busy={busy} submit={payload => void action("answer", payload)} />
-        <DatasetWorkspace onDataset={setDataset} />
+        <DatasetWorkspace onDataset={setDataset} run={run} validated={Boolean(snapshot?.state.data.dataset)} selected={snapshot?.state.data.dataset?.id ?? snapshot?.state.data.requirements?.dataset_id ?? undefined} />
       </Workspace></div>
-      {page === "history" && <HistoryPage open={(id, destination) => { setRun(id); setDataset(undefined); setError(""); setProject(current => current + 1); setReplay(destination === "replay"); setPage(destination ? "developer" : "workspace"); }} />}
+      {page === "history" && <HistoryPage open={(id, destination) => { draft.current = ""; setRun(id); setDataset(undefined); setError(""); setProject(current => current + 1); setReplay(destination === "replay"); setPage(destination ? "developer" : "workspace"); }} />}
       {page === "faculty" && <main className="page stack"><h2>Faculty demonstration</h2>
         {!run && <button className="button" onClick={() => setPage("history")}>Choose a saved project</button>}
         {evidenceError && <p role="alert">{evidenceError}</p>}
         <Activity key={run} snapshot={snapshot} busy={false} submit={() => undefined} faculty />
       </main>}
       {page === "settings" && <Settings preferences={preferences} update={setPreferences} api={api} resetLayout={() => setLayout(value => value + 1)} />}
-      {page === "developer" && <Suspense fallback={<p role="status">Loading Developer Console…</p>}><DeveloperConsole initialRun={run} replay={replay} close={() => setPage("workspace")} /></Suspense>}
+      {page === "developer" && <Suspense fallback={<p role="status">Loading Developer Console…</p>}><DeveloperConsole initialRun={run} replay={replay} shared={snapshot} close={() => setPage("workspace")} /></Suspense>}
     </div>
     <footer className="statusbar" aria-label="Application status">
       <span className="connection-dot" data-connected={api === "Connected"} /> API {api}

@@ -100,6 +100,11 @@ def build_snapshot(manager, store, run_id, state):
                 attempts.append({"execution_id": identifier, "evidence": pieces})
         sections[agent.value] = attempts
     metrics = {}
+    training_job = None
+    if "training" in state.agents:
+        worker_id = uuid5(NAMESPACE_URL, f"{run_id}:training:{state.retries}")
+        worker_folder = run_directory(manager.workspace, worker_id)
+        training_job = read_evidence(worker_folder / "status.json")
     if state.data.get("training_id"):
         training = run_directory(manager.workspace, UUID(state.data["training_id"]))
         metrics = {name: data for name in sorted(TRAINING) if (data := read_evidence(training / name)) is not None}
@@ -119,6 +124,7 @@ def build_snapshot(manager, store, run_id, state):
         "decisions": [row for row in rows if row["event_type"] in {"workflow.route", "workflow.interaction.answered"}],
         "tools": [row for row in rows if row["event_type"].startswith("workflow.tool.")],
         "llm_invocations": llm, "timeline": rows, "dspm": read_evidence(folder / "dataset/candidate_evidence.json"),
+        "training_job": training_job,
         "training": metrics,
         "statistics": {"indexed_events": store.count(run_id), "visible_events": len(rows),
                        "communications": len(handoffs), "artifacts": len(artifacts),
