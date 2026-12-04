@@ -15,7 +15,7 @@ The rows group the Phase 12 acceptance areas. Verified coverage for this grouped
 | R9 | Standalone export and prediction agreement | Critical | `backend/app/project_export.py` | Phase 11 extracted runs | Implemented and verified |
 | R10 | Desktop panels and inspector | Major | `frontend/src/panels/Activity.tsx` | final Electron screenshots | Implemented and verified |
 | R11 | Full graph coverage | Major | `frontend/src/panels/RecordedChart.tsx` | signed bars and evaluation charts observed; waterfall missing | Partially implemented |
-| R12 | Checkpoint restoration | Critical | `backend/app/orchestrator/manager.py` | backend restart tests and saved selection | Implemented and verified |
+| R12 | Checkpoint restoration | Critical | `backend/app/orchestrator/manager.py` | actual Windows Electron closure and controlled owned backend restart during active fits | Implemented and verified |
 | R13 | Desktop cancellation during active fit | Major | `frontend/src/panels/Conversation.tsx` | backend tests only | Implemented but unverified |
 | R14 | Kaggle discovery | Major | `backend/app/dataset_engine/engine.py` | credentials unavailable | Blocked |
 | R15 | Resource benchmarks | Major | `frontend/electron/integration.cjs` | startup and process sample only | Partially implemented |

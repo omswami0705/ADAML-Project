@@ -76,10 +76,16 @@ function supervisor(root, port) {
   }
 
   return {
-    status: () => ({ ...state, logs }),
+    status: () => ({ ...state, logs, owned_pid: processHandle?.pid }),
     start() {
       if (!pending && !stopped) pending = start().finally(() => { pending = undefined; });
       return pending;
+    },
+    async restartOwned() {
+      if (!processHandle) throw new Error("The backend is externally owned.");
+      await this.stop();
+      stopped = false;
+      await this.start();
     },
     async stop() {
       stopped = true;
@@ -88,7 +94,10 @@ function supervisor(root, port) {
       const exited = new Promise(resolve => child.once("exit", resolve));
       child.stdin.end();
       await Promise.race([exited, delay(5000, undefined, { ref: false })]);
-      if (processHandle === child) child.kill();
+      if (processHandle === child) {
+        child.kill();
+        await exited;
+      }
     },
   };
 }

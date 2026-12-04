@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, StrictFloat
 from ..dataset_engine.schemas import Metadata, Requirements
 from ..dspm.model_data import DataError, load
 from ..dspm.model_explain import compare, explain, frame_for, sensitivity
+from ..dspm.provenance import provenance
 from ..dspm.model_ranking import RankingRequest, rank
 from ..dspm.model_registry import activate, directory, load_model, metadata, model_directory, versions
 from ..dspm.model_training import TrainingOptions
@@ -97,6 +98,14 @@ def cancel(run_id: UUID, request: Request):
 @router.get("/models")
 def models(request: Request):
     return versions(root(request))
+
+
+@router.get("/training/provenance")
+def training_provenance(request: Request, model_id: UUID | None = None):
+    try:
+        return provenance(root(request), model_id)
+    except (DataError, OSError, ValueError) as failure:
+        raise error(422, str(failure)) from None
 
 
 @router.get("/models/active")

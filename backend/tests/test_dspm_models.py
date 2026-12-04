@@ -169,3 +169,10 @@ def test_api_websocket_blocking_and_inspection(corpus, trained):
         assert "dspm.training.started" in events and "dspm.training.blocked" in events
         assert client.get(f"/api/dspm/traces/{job}").status_code == 200
         assert client.get("/api/dspm/traces/not-a-uuid").status_code == 422
+
+def test_provenance_default_does_not_select_experimental_artifact(tmp_path):
+    from backend.app.dspm.provenance import provenance
+
+    result = provenance(tmp_path, None)
+    assert result["active_model_id"] is None
+    assert "No reviewed model" in result["unavailable"]

@@ -7,6 +7,8 @@ const os = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
 const csv = process.env.ADAML_TEST_CSV;
 const discoveredRun = process.env.ADAML_DISCOVERY_RUN;
+const restart = process.env.ADAML_TEST_RESTART;
+const restartEvidence = path.resolve("workspace/reports/final", "restart-" + restart + ".json");
 const recovery = process.env.ADAML_TEST_RECOVERY === "1";
 const liveBinary = process.env.ADAML_LIVE_BINARY === "1";
 const replayRun = process.env.ADAML_REPLAY_RUN;
@@ -16,7 +18,7 @@ const scenario = liveBinary ? "live-binary" : discoveredRun ? "discovery" : task
 const screenshots = path.resolve("workspace/screenshots/phase10");
 const reports = path.resolve("workspace/reports/phase10");
 app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "adaml-phase10-")));
-require("./main.cjs");
+const { backend } = require("./main.cjs");
 
 app.whenReady().then(async () => {
   const [window] = BrowserWindow.getAllWindows();
@@ -72,6 +74,39 @@ app.whenReady().then(async () => {
     window.setContentSize(1366, 768);
     await capture("workspace-1366x768");
     window.setContentSize(1920, 1080);
+    async function restore(runId) {
+      await click("nav button", "History");
+      await wait("document.querySelector('.history-row > button')", "History after restart");
+      const index = await execute("window.adaml.workflow('history').then(items => items.findIndex(run => run.run_id === " + JSON.stringify(runId) + "))");
+      assert.ok(index >= 0);
+      await execute("document.querySelectorAll('.history-row > button')[" + index + "].click()");
+      await wait("document.body.innerText.includes('Resume run')", "Interrupted run restored");
+      await capture(restart + "-paused", "final");
+      await click(".composer button", "Resume run");
+      await wait("document.querySelector('.statusbar-end')?.textContent.includes('failed') || document.querySelector('.statusbar-end')?.textContent.includes('completed')", "Checkpoint recovery outcome");
+      if (await execute("Boolean(Array.from(document.querySelectorAll('.composer button')).find(node => node.textContent.includes('Retry run')))")) {
+        await click(".composer button", "Retry run");
+      }
+      await wait("document.querySelector('.statusbar-end')?.textContent.includes('completed')", "Recovered training completion", 90000);
+      await capture(restart + "-completed", "final");
+      const after = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(runId) + ")");
+      const evidence = JSON.parse(fs.readFileSync(restartEvidence, "utf8"));
+      assert.equal(after.overview.run_id, evidence.run_id);
+      assert.equal(after.overview.project_id, evidence.project_id);
+      assert.ok(after.training["evaluation_report.json"]);
+      assert.ok(after.timeline.at(-1).sequence_number > evidence.before_sequence);
+      const newPid = backend.status().owned_pid;
+      assert.ok(newPid && newPid !== evidence.before_pid);
+      assert.throws(() => process.kill(evidence.before_pid, 0), { code: "ESRCH" });
+      fs.writeFileSync(restartEvidence, JSON.stringify({ ...evidence, after_pid: newPid,
+        after_job: after.state.data.training_id, after_sequence: after.timeline.at(-1).sequence_number,
+        outcome: after.overview.status, evaluation: after.training["evaluation_report.json"], previous_process_exited: true }, null, 2));
+    }
+    if (restart === "electron" && process.env.ADAML_RESTORE_RESTART === "1") {
+      await restore(JSON.parse(fs.readFileSync(restartEvidence, "utf8")).run_id);
+      app.quit();
+      return;
+    }
     if (replayRun) {
       await click("nav button", "History");
       await wait("document.querySelector('.history-row > button')", "Saved runs");
@@ -109,6 +144,13 @@ app.whenReady().then(async () => {
         fs.writeFileSync(path.resolve("workspace/reports/final/desktop_measurements.json"), JSON.stringify({
           connected_startup_ms: startupMs, renderer_cpu_processes: app.getAppMetrics().map(({ type, cpu, memory }) => ({ type, cpu, memory }))
         }, null, 2));
+      }
+      if (process.env.ADAML_TEST_PROVENANCE === "1") {
+        await click("nav button", "Developer Console");
+        await wait("document.querySelector('[aria-label=\"Inspection views\"]')", "Developer Console");
+        await click("main nav button", "DSPM inspector");
+        await wait("document.querySelector('[aria-label=\"Training label distribution\"]')", "Recorded training distribution");
+        await capture("dspm-training-provenance", "final");
       }
       await click("nav button", "Faculty mode");
       const chart = process.env.ADAML_TEST_GRAPH || "Evaluation chart";
@@ -197,6 +239,24 @@ app.whenReady().then(async () => {
     await wait("document.body.innerText.includes('Start local CPU training')", "Training confirmation");
     const trainingRun = await execute("window.adaml.workflow('history').then(items => items[0].run_id)");
     await click(".question button", "Start local CPU training");
+    if (restart) {
+      await wait("document.body.innerText.includes('Worker running')", "Active worker");
+      const snapshot = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(trainingRun) + ")");
+      assert.equal(snapshot.training_job.status, "running");
+      const pid = backend.status().owned_pid;
+      assert.ok(pid);
+      fs.mkdirSync(path.dirname(restartEvidence), { recursive: true });
+      fs.writeFileSync(restartEvidence, JSON.stringify({ run_id: trainingRun, project_id: snapshot.overview.project_id,
+        before_pid: pid, before_job: snapshot.training_job.run_id, before_sequence: snapshot.timeline.at(-1).sequence_number }, null, 2));
+      if (restart === "electron") {
+        window.close();
+        return;
+      }
+      await backend.restartOwned();
+      await restore(trainingRun);
+      app.quit();
+      return;
+    }
     if (recovery) {
       await wait("document.body.innerText.includes('Worker running')", "Active worker");
       const before = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(trainingRun) + ")");

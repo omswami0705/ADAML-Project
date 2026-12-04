@@ -99,6 +99,7 @@ const desktopRoutes = {
   llm: ["GET", () => "/api/llm/status"],
   providers: ["GET", () => "/api/datasets/providers/status"],
   dspm: ["GET", () => "/api/dspm/models"],
+  dspmProvenance: ["GET", id => "/api/dspm/training/provenance" + (id ? "?model_id=" + id : "")],
 };
 
 ipcMain.handle("adaml:workflow", async (event, operation, id, payload, interaction) => {
@@ -109,6 +110,7 @@ ipcMain.handle("adaml:workflow", async (event, operation, id, payload, interacti
   if (operation === "answer" && (typeof interaction !== "string" || !uuidPattern.test(interaction))) {
     throw new Error("Choose an active interaction.");
   }
+  if (operation === "dspmProvenance" && id && !uuidPattern.test(id)) throw new Error("Choose a valid DSPM model.");
   const [method, path] = desktopRoutes[operation];
   const body = method === "POST" && payload !== undefined ? JSON.stringify(payload) : undefined;
   if (body && body.length > 12000) throw new Error("Workflow input exceeds the size limit.");
@@ -251,3 +253,4 @@ app.on("before-quit", event => {
   void backend.stop().finally(() => app.quit());
 });
 app.on("window-all-closed", () => app.quit());
+module.exports = { backend };

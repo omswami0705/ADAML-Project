@@ -1,5 +1,6 @@
 /** Presents a separate read-only ADAML console with live trace refresh and recorded replay. */
 import { useEffect, useState } from "react";
+import { workflow } from "../services/workflows";
 import { useWorkflow } from "../hooks/useWorkflow";
 
 const views = [
@@ -55,6 +56,21 @@ export function DeveloperConsole({ close, initialRun = "", replay = false, share
 
   useEffect(() => { setStep(0); }, [run]);
 
+  const [provenance, setProvenance] = useState<{training_data?: { rows: number; label_histogram: Record<string, number> }; unavailable?: string}>();
+  useEffect(() => {
+    if (view !== "dspm") return;
+    let current = true;
+    const evidence = data.dspm as { candidates?: { dspm_prediction?: { model_version?: string } }[] } | undefined;
+    const model = evidence?.candidates?.find(row => row.dspm_prediction?.model_version)?.dspm_prediction?.model_version;
+    setProvenance(undefined);
+    void workflow<NonNullable<typeof provenance>>("dspmProvenance", model).then(value => {
+      if (current) setProvenance(value);
+    }, failure => {
+      if (current) setProvenance({ unavailable: String(failure) });
+    });
+    return () => { current = false; };
+  }, [view, data.dspm]);
+
   const frames = data.timeline ?? [];
   const current = view === "replay" ? frames[step] : data[view];
   return <main className="mx-auto max-w-7xl space-y-4 p-6">
@@ -77,6 +93,14 @@ export function DeveloperConsole({ close, initialRun = "", replay = false, share
         className={`rounded border px-3 py-2 text-sm ${view === id ? "border-blue-400 bg-blue-950" : "border-slate-700"}`}
         onClick={() => setView(id)}>{label}</button>)}
     </nav>
+    {view === "dspm" && <details open><summary>DSPM training provenance</summary>
+      {provenance?.training_data && <div aria-label="Training label distribution">
+        {Object.entries(provenance.training_data.label_histogram).map(([bin, count]) => <div className="row-between" key={bin}>
+          <span>{bin}–{Number(bin) + 9}</span><meter min={0} max={provenance.training_data!.rows} value={count} /> <span>{count}</span>
+        </div>)}
+      </div>}
+      <pre>{provenance === undefined ? "Loading recorded provenance…" : JSON.stringify(provenance, null, 2)}</pre>
+    </details>}
     {view === "communications" && <Communication links={data.communication_graph ?? []} />}
     {view === "replay" && frames.length > 0 && <label className="flex items-center gap-3">
       Recorded event {step + 1} of {frames.length}

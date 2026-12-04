@@ -40,7 +40,7 @@ def main():
     gaps = [
         {"priority": "P1", "issue": "Independent DSPM labels are pending. Reviewed model readiness is blocked."},
 
-        {"priority": "P1", "issue": "Native Save ZIP dialog and active-fit cancellation/restart have no final desktop verification."},
+        {"priority": "P1", "issue": "Native Save ZIP and explicit active-fit user cancellation still lack final desktop verification."},
         {"priority": "P2", "issue": "Kaggle credentials unavailable, SHAP waterfall and export cancellation/cleanup incomplete."},
         {"priority": "P2", "issue": "Matched before/after performance and peak backend memory were not measured."},
     ]
@@ -79,9 +79,17 @@ def main():
             "export_checks": read(phase11 / "security_validation_report.json")},
         "release_readiness": status,
     }
+    recovery = output / "active_training_recovery_test.json"
+    if recovery.is_file():
+        outcome = read(recovery)
+        for name, key in (("electron", "electron_closure"), ("backend", "backend_interruption")):
+            path = output / f"restart-{name}.json"
+            if path.is_file() and (restart := read(path)).get("outcome") == "completed":
+                outcome[key] = restart
+        recovery.write_text(json.dumps(outcome, indent=2), encoding="utf-8")
     payloads["regression_test_results"] = test
     for name in ("independent_labeling_status", "dspm_independent_evaluation",
-                 "active_training_recovery_test", "live_binary_discovery_test"):
+                 "active_training_recovery_test", "live_binary_discovery_test", "dspm_training_provenance"):
         path = output / (name + ".json")
         if path.is_file():
             payloads[name] = read(path)
