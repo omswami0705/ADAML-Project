@@ -107,11 +107,12 @@ def render(root, specs, version):
         if chart["kind"] == "heatmap":
             data = chart["series"][0]
             matrix = np.array(data["z"], dtype=float)
-            image = axis.imshow(matrix, cmap="RdBu_r", vmin=-1, vmax=1)
+            low, high = chart.get("color_range", (-1, 1))
+            image = axis.imshow(matrix, cmap="RdBu_r", vmin=low, vmax=high)
             axis.set_xticks(range(len(data["x"])), data["x"], rotation=55, ha="right", fontsize=8)
             axis.set_yticks(range(len(data["y"])), data["y"], fontsize=8)
-            fig.colorbar(image, ax=axis, label="Pearson r")
-            plot.add_heatmap(x=data["x"], y=data["y"], z=data["z"], zmin=-1, zmax=1, colorscale="RdBu")
+            fig.colorbar(image, ax=axis, label=chart.get("color_label", "Pearson r"))
+            plot.add_heatmap(x=data["x"], y=data["y"], z=data["z"], zmin=low, zmax=high, colorscale="RdBu")
         else:
             categorical = all(isinstance(x, str) for item in chart["series"] for x in item["x"])
             labels = list(dict.fromkeys(x for item in chart["series"] for x in item["x"])) if categorical else []

@@ -39,6 +39,27 @@ ipcMain.handle("adaml:socket-url", (event) => {
   return `ws://127.0.0.1:${port}/ws`;
 });
 
+async function inspect(path) {
+  const response = await fetch(`http://127.0.0.1:${port}/api/inspection/${path}`, {
+    redirect: "error", signal: AbortSignal.timeout(12000),
+  });
+  if (!response.ok) throw new Error("The local inspection API is unavailable.");
+  return response.json();
+}
+
+ipcMain.handle("adaml:inspection-runs", (event) => {
+  assertLocalRenderer(event);
+  return inspect("runs");
+});
+
+ipcMain.handle("adaml:inspection-run", (event, id) => {
+  assertLocalRenderer(event);
+  if (typeof id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+    throw new Error("Choose a valid workflow.");
+  }
+  return inspect(`runs/${id}/snapshot`);
+});
+
 async function datasetRequest(path, options) {
   const response = await fetch(`http://127.0.0.1:${port}/api/datasets/${path}`, {
     ...options,

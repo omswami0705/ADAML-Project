@@ -110,3 +110,9 @@ Start ADAML and open the backend's `/docs` page. Upload a CSV with `POST /api/da
 ```
 
 See the [workflow API reference](docs/WORKFLOW_API_REFERENCE.md) and [faculty demo](docs/MULTI_AGENT_FACULTY_DEMONSTRATION.md).
+
+## Inspect workflow evidence
+
+Open **Developer Console** from the desktop top bar, select a workflow, and inspect agent attempts, handoffs, lineage, state changes, and replay. To generate the faculty report and chart files, open `/api/inspection/runs/{run_id}/faculty` on the local backend.
+
+See the [Developer Console guide](docs/DEVELOPER_CONSOLE.md), [inspection API reference](docs/OBSERVABILITY_API_REFERENCE.md), and [faculty walkthrough](docs/FACULTY_DEMONSTRATION_GUIDE.md).

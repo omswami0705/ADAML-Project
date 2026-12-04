@@ -35,12 +35,13 @@ def read_events(path: Path, offset: int):
 @router.websocket("/ws")
 async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_run_id: UUID | None = None,
                         dspm_run_id: UUID | None = None, llm_invocation_id: UUID | None = None,
-                        workflow_run_id: UUID | None = None) -> None:
+                        workflow_run_id: UUID | None = None, inspection_run_id: UUID | None = None,
+                        after: int = 0) -> None:
     # Chromium sends file:// from the packaged Electron renderer.
     if socket.headers.get("origin") not in (None, "null", "file://"):
         await socket.close(code=1008)
         return
-    if any(item is not None for item in (run_id, dataset_run_id, dspm_run_id, llm_invocation_id, workflow_run_id)) and (
+    if any(item is not None for item in (run_id, dataset_run_id, dspm_run_id, llm_invocation_id, workflow_run_id, inspection_run_id)) and (
         socket.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
         socket.headers.get("origin") == "null"
     ):
@@ -49,6 +50,9 @@ async def status_socket(socket: WebSocket, run_id: UUID | None = None, dataset_r
 
     await socket.accept()
     await socket.send_json({"type": "connection_status", "status": "connected"})
+    if inspection_run_id is not None:
+        await stream_inspection(socket, inspection_run_id, max(0, after))
+        return
     if workflow_run_id is not None:
         await stream_workflow(socket, workflow_run_id)
         return
@@ -211,6 +215,33 @@ async def stream_workflow(socket: WebSocket, identifier: UUID):
                     return
             except TimeoutError:
                 continue
+    except WorkflowError:
+        await socket.close(code=1008)
+    except WebSocketDisconnect:
+        return
+
+
+async def stream_inspection(socket: WebSocket, identifier: UUID, after: int):
+    from ..orchestrator.manager import WorkflowError
+    manager, store = socket.app.state.workflows, socket.app.state.observations
+    try:
+        while True:
+            status = manager.status(identifier)
+            rows = await run_in_threadpool(store.events, identifier, after)
+            for row in rows:
+                await socket.send_json({"type": "inspection.event", **row})
+                after = row["sequence_number"]
+            if len(rows) == 100:
+                continue
+            if status["status"] not in {"created", "running"}:
+                await socket.send_json({"type": "inspection.status", **status, "sequence": after})
+                await socket.close()
+                return
+            try:
+                if (await asyncio.wait_for(socket.receive(), timeout=.35))["type"] == "websocket.disconnect":
+                    return
+            except TimeoutError:
+                pass
     except WorkflowError:
         await socket.close(code=1008)
     except WebSocketDisconnect:

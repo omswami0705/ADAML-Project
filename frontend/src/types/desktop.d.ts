@@ -3,6 +3,8 @@ interface Window {
   adaml?: {
     health(): Promise<boolean>;
     socketUrl(): Promise<string>;
+    inspectRuns(): Promise<{ run_id: string; status: string }[]>;
+    inspectRun(id: string): Promise<unknown>;
     uploadCsv(name: string, content: ArrayBuffer): Promise<{ dataset: DatasetRecord; profile: DatasetProfile }>;
     confirmCsv(id: string, task: string, target: string | null): Promise<DatasetRecord>;
   };

@@ -18,10 +18,19 @@ from ..llm.service import sanitize
 from ..ml_engine.config import EngineError
 from ..ml_engine.engine import write_json
 from ..ml_engine.jobs import run_directory
+from ..observability.store import public
 from ..tracing.writer import TraceEvent, TraceWriter
 from .state import Answer, GraphState, Run
 
 ORDER = tuple(REGISTRY)
+READS = {
+    "requirements": ("draft_requirements",), "resource_analysis": (),
+    "dataset": ("requirements", "dataset_candidates"),
+    "data_engineering": ("dataset", "requirements", "resources"),
+    "model_selection": ("dataset", "requirements", "resources", "preprocessing"),
+    "training": ("models", "dataset", "requirements", "resources", "preprocessing"),
+    "evaluation": ("training_id",), "development": ("requirements", "dataset", "preprocessing", "selected_model", "training_id", "evaluation"),
+}
 
 
 class WorkflowError(ValueError):
@@ -88,9 +97,14 @@ class WorkflowManager:
             folder = self.agents.folder(state, agent)
             execution_id = str(uuid4())
             execution = folder / "executions" / execution_id
+            if execution.resolve() != execution:
+                raise WorkflowError("Unsafe execution evidence directory.")
             execution.mkdir(parents=True, exist_ok=False)
+            before = dict(state.data)
+            previous_status = state.status
+            owners = dict(before.get("_observability_sources", {}))
             previous = ORDER[ORDER.index(agent)-1] if ORDER.index(agent) else None
-            model_input = {key: state.data[key] for key in inputs if key in state.data}
+            model_input = {key: state.data[key] for key in READS[agent.value] if key in state.data}
             source = f"{previous.value}/output.json" if previous else "workflow_input"
             evidence = sanitize({"agent": agent, "inputs": model_input, "upstream": source})
             write_json(folder / "input.json", evidence)
@@ -98,13 +112,24 @@ class WorkflowManager:
             write_json(execution / "execution_plan.json", {"tools": list(tools), "timeout_seconds": timeout})
             self.emit(state, "agent.started", agent, agent_id=agent, execution_id=execution_id,
                       status="running", activity=title)
+            for key in model_input:
+                owner = owners.get(key)
+                if owner and owner["agent"] != agent:
+                    self.emit(state, "communication.recorded", agent, execution_id=execution_id,
+                              sender=owner["agent"], sender_execution_id=owner["execution_id"],
+                              receiver=agent, field=key, artifact=owner["artifact"], status="consumed")
+            trace_setup_ms = (monotonic() - started) * 1000
             state.status = "running"
             state.error = None
             try:
                 if missing := set(inputs) - set(state.data):
                     raise EngineError("Missing required agent inputs: " + ", ".join(sorted(missing)))
-                async with asyncio.timeout(timeout):
-                    result = await getattr(self.agents, agent.value)(state)
+                instrument = self.agents.execution.set((state.run_id, agent, execution_id))
+                try:
+                    async with asyncio.timeout(timeout):
+                        result = await getattr(self.agents, agent.value)(state)
+                finally:
+                    self.agents.execution.reset(instrument)
                 state.data.update(result.updates)
                 state.pending = result.interaction
                 state.answer = None
@@ -123,6 +148,12 @@ class WorkflowManager:
                 output = sanitize(result.model_dump(mode="json"))
                 write_json(folder / "output.json", output)
                 write_json(execution / "output.json", output)
+                reference = execution.relative_to(self.writer(state).directory).as_posix() + "/output.json"
+                for key in result.updates:
+                    owners[key] = {"agent": agent.value, "execution_id": execution_id, "artifact": reference}
+                state.data["_observability_sources"] = owners
+                self.emit(state, "artifact.registered", agent, execution_id=execution_id, artifact=reference,
+                          fields=list(result.updates), status="produced")
             except (EngineError, DatasetError, HTTPException, TimeoutError, ValidationError, OSError, ValueError, RuntimeError) as error:
                 state.pending = None
                 state.status = "failed"
@@ -135,6 +166,7 @@ class WorkflowManager:
             if agent == AgentName.DATASET:
                 actual_tools = [name for name in actual_tools if name != "DSPM"]
             detail = {"status": status, "agent_id": agent, "execution_id": execution_id, "activity": title, "seconds": duration,
+                      "input_trace_setup_ms": trace_setup_ms,
                       "configured_tools": list(tools), "tools": actual_tools, "rss_bytes": psutil.Process().memory_info().rss,
                       "error": state.error}
             state.agents[agent.value] = detail
@@ -143,8 +175,16 @@ class WorkflowManager:
             write_json(execution / "validation_report.json", {"status": status, "error": state.error})
             write_json(execution / "tool_calls.json", {"credited_services": actual_tools})
             self.emit(state, "agent.finished", agent, **detail)
+            changes = {key: {"before": public(before.get(key)), "after": public(value)}
+                       for key, value in state.data.items() if key != "_observability_sources" and before.get(key) != value}
+            if previous_status != state.status:
+                changes["workflow_status"] = {"before": previous_status, "after": state.status}
+            if changes:
+                self.emit(state, "state.changed", agent, execution_id=execution_id, changes=changes)
             route = self.route({"run": state.model_dump(mode="json")})
-            self.emit(state, "route", agent, previous=agent, next=route, status=state.status)
+            self.emit(state, "route", agent, execution_id=execution_id, previous=agent, next=route, status=state.status,
+                      condition="pending interaction, failure, completion or next stage",
+                      evidence={"pending": state.pending.kind if state.pending else None, "retry_count": state.retries})
             self.writer(state).shared_state(Run.model_validate(sanitize(state.model_dump(mode="json"))))
             return {"run": state.model_dump(mode="json")}
         return execute

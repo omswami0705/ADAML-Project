@@ -15,6 +15,7 @@ from .api.dspm_models import router as dspm_models_router
 from .api.status import router as status_router
 from .api.llm import router as llm_router
 from .api.workflows import router as workflow_router
+from .api.inspection import router as inspection_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
 from .dataset_engine.storage import DatasetError
@@ -23,6 +24,7 @@ from .ml_engine.config import Limits
 from .ml_engine.jobs import RunManager
 from .llm.service import LLMError, LocalLLM
 from .orchestrator.manager import WorkflowError, WorkflowManager
+from .observability.store import Store
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -47,6 +49,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             async with AsyncSqliteSaver.from_conn_string(str(checkpoint)) as saver:
                 app.state.workflows = WorkflowManager(app, saver)
+                app.state.observations = Store(app.state.ml.workspace)
                 try:
                     yield
                 finally:
@@ -65,6 +68,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(dspm_models_router)
     app.include_router(llm_router)
     app.include_router(workflow_router)
+    app.include_router(inspection_router)
 
     @app.exception_handler(WorkflowError)
     async def workflow_error(_request: Request, error: WorkflowError):
@@ -84,7 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def protect_local_routes(request: Request, call_next):
         same_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/", "/api/workflows")) and (
+        if request.url.path.startswith(("/api/ml/", "/api/datasets/", "/api/dspm/", "/api/llm/", "/api/workflows", "/api/inspection")) and (
             request.url.hostname not in {"localhost", "127.0.0.1", "::1"} or
             request.headers.get("origin") not in (None, "file://", same_origin)
         ):

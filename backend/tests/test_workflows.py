@@ -60,6 +60,17 @@ def test_upload_restart_resume_and_training(tmp_path):
                 if item["type"] == "workflow.status":
                     break
         assert "workflow.agent.finished" in types and "workflow.interaction.answered" in types
+        trace = client.get(f"/api/inspection/runs/{run}/snapshot").json()
+        assert trace["overview"]["status"] == "completed"
+        assert any(row["payload"]["field"] == "training_id" for row in trace["communications"])
+        assert trace["state_history"] and trace["tools"] and trace["training"]["evaluation_report.json"]
+        assert trace["artifacts"] and any(item["consumers"] for item in trace["artifacts"])
+        frames = client.get(f"/api/inspection/runs/{run}/replay?after=4&limit=3").json()
+        assert [row["sequence_number"] for row in frames["frames"]] == [5, 6, 7]
+        with client.websocket_connect(f"ws://127.0.0.1/ws?inspection_run_id={run}&after=4") as socket:
+            assert socket.receive_json()["type"] == "connection_status"
+            assert socket.receive_json()["sequence_number"] == 5
+        assert client.get(f"/api/inspection/runs/{run}/artifacts/00000000-0000-0000-0000-000000000000").status_code == 404
 
 
 def test_unsupported_and_user_cancellation(tmp_path):

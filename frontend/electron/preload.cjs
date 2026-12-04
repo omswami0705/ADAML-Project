@@ -7,6 +7,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("adaml", {
   health: () => ipcRenderer.invoke("adaml:health"),
   socketUrl: () => ipcRenderer.invoke("adaml:socket-url"),
+  inspectRuns: () => ipcRenderer.invoke("adaml:inspection-runs"),
+  inspectRun: (id) => ipcRenderer.invoke("adaml:inspection-run", id),
   uploadCsv: (name, content) => ipcRenderer.invoke("adaml:upload-csv", name, content),
   confirmCsv: (id, task, target) => ipcRenderer.invoke("adaml:confirm-csv", id, task, target),
 });

@@ -1,6 +1,8 @@
 """Implement the eight ADAML stages by composing existing dataset, LLM and local ML services."""
 import asyncio
 import json
+from contextvars import ContextVar
+from time import monotonic
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
@@ -27,6 +29,7 @@ from ..ml_engine.resources import snapshot
 from ..orchestrator.state import Interaction, Run
 from ..schemas.project import ProblemType
 from .base import AgentName
+from ..tracing.writer import TraceEvent, TraceWriter
 
 REGISTRY = {
     AgentName.REQUIREMENTS: ("Extract and confirm requirements", (), ("requirements",), ("Ollama", "requirement_checks"), 150),
@@ -60,6 +63,28 @@ class Agents:
     def __init__(self, app):
         self.app = app
         self.workspace = app.state.ml.workspace
+        self.execution = ContextVar("workflow_agent_execution", default=None)
+
+    async def call(self, tool, function, *arguments, sync=False):
+        current = self.execution.get()
+        started = monotonic()
+
+        def record(status, error=None):
+            if current:
+                run_id, agent, identifier = current
+                TraceWriter(self.workspace, run_id).record(TraceEvent(
+                    agent=agent, operation=f"workflow.tool.{status}", tool=tool, duration_ms=(monotonic()-started)*1000,
+                    input_source="agent_inputs", output_destination=f"runs/{run_id}/{agent.value}",
+                    tool_result={"execution_id": identifier, "tool_name": tool, "status": status, "argument_count": len(arguments)},
+                    error=error))
+        record("started")
+        try:
+            output = await asyncio.to_thread(function, *arguments) if sync else await function(*arguments)
+        except (Exception, asyncio.CancelledError) as error:
+            record("failed", type(error).__name__)
+            raise
+        record("completed")
+        return output
 
     def folder(self, state, agent):
         base = run_directory(self.workspace, state.run_id)
@@ -77,7 +102,7 @@ class Agents:
                                  problem_type=config.problem_type or "unknown", target_description=config.target).model_dump(mode="json")
             if config.use_llm and config.problem_type is None:
                 try:
-                    response = await self.app.state.llm.request(Task.REQUIREMENTS, Generate(prompt=config.prompt,
+                    response = await self.call("Qwen requirements", self.app.state.llm.request, Task.REQUIREMENTS, Generate(prompt=config.prompt,
                                         project_id=state.project_id, run_id=state.run_id))
                     prior = {key: value for key, value in response["output"].items() if key != "validation"}
                     prior["invocation_id"] = response["invocation_id"]
@@ -100,7 +125,7 @@ class Agents:
         return AgentResult(updates={"requirements": req})
 
     async def resource_analysis(self, state):
-        resources = await asyncio.to_thread(snapshot, self.workspace)
+        resources = await self.call("psutil snapshot", snapshot, self.workspace, sync=True)
         if resources["available_ram_bytes"] < 512 * MIB or resources["available_storage_bytes"] < 32 * MIB:
             return pause(AgentName.RESOURCES, "resources", "Free memory or disk space, then retry the resource check.", resources=resources)
         resources.update(gpu=None, threads=min(2, resources["logical_cores"]), max_models=3, train_timeout_seconds=300)
@@ -140,14 +165,14 @@ class Agents:
                     query = SearchRequest(problem_statement=req["problem_statement"], problem_type=task,
                                           target=target or req.get("target_description"), domain=req.get("domain") or "",
                                           expected_features=req.get("expected_features", []))
-                    found = await engine.search(search_id, query)
+                    found = await self.call("provider search", engine.search, search_id, query)
                     options = found["candidates"]
                     evidence = {"search_id": str(search_id), "providers": found["providers"], "method": found["method"]}
                     if options:
                         if self.app.state.llm.training_busy():
                             raise EngineError("Wait for local training before calculating dataset embeddings.")
                         async with self.app.state.llm.gate:
-                            options, method = await asyncio.to_thread(self.rank_candidates, state, query, options)
+                            options, method = await self.call("DSPM ranking and TreeSHAP", self.rank_candidates, state, query, options, sync=True)
                         evidence["dspm_method"] = method
                     write_json(self.folder(state, AgentName.DATASET) / "candidate_evidence.json", {"candidates": options, **evidence})
                     options = [{"id": row["id"], "metadata": {"name": row["metadata"]["name"]},
@@ -163,8 +188,8 @@ class Agents:
         if task != ProblemType.CLUSTERING and not target:
             return pause(AgentName.DATASET, "dataset", "Choose the target column.", [{"target": name, "dataset_id": str(identifier)} for name in metadata.get("possible_targets", [])],
                          requirements={**req, "dataset_id": str(identifier)})
-        result = await asyncio.to_thread(engine.confirm, identifier,
-                  DatasetRequirements(problem_type=task, target=target), True)
+        result = await self.call("managed CSV validation", engine.confirm, identifier,
+                  DatasetRequirements(problem_type=task, target=target), True, sync=True)
         if not result["ready"]:
             return pause(AgentName.DATASET, "dataset", "The CSV failed validation. Select another dataset or correct the target.",
                          [{"issues": result["validation"]["errors"], "dataset_id": str(identifier)}],
@@ -207,7 +232,7 @@ class Agents:
 
     async def data_engineering(self, state):
         planned = Preprocessing()
-        profile = await asyncio.to_thread(inspect, self.ml_request(state), "profile", self.workspace)
+        profile = await self.call("CSV profile", inspect, self.ml_request(state), "profile", self.workspace, sync=True)
         profile.pop("preview", None)
         folder = self.folder(state, AgentName.ENGINEERING)
         write_json(folder / "dataset_profile.json", profile)
@@ -220,7 +245,7 @@ class Agents:
         return AgentResult(updates={"profile": summary, "preprocessing": (state.answer.preprocessing or planned).model_dump(mode="json")})
 
     async def model_selection(self, state):
-        models = await asyncio.to_thread(inspect, self.ml_request(state), "recommend", self.workspace)
+        models = await self.call("CPU estimator registry", inspect, self.ml_request(state), "recommend", self.workspace, sync=True)
         return AgentResult(updates={"models": models})
 
     async def training(self, state):

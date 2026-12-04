@@ -1,11 +1,14 @@
 /** Mounts the React desktop shell and presents real backend connection indicators. */
 import { createRoot } from "react-dom/client";
+import { useState } from "react";
 import { useConnection } from "./hooks/useConnection";
 import { Workspace } from "./panels/Workspace";
+import { DeveloperConsole } from "./panels/DeveloperConsole";
 import "./styles.css";
 
 function Desktop() {
   const { api, activity } = useConnection();
+  const [developer, setDeveloper] = useState(false);
   return (
     <>
       <header className="topbar">
@@ -16,9 +19,10 @@ function Desktop() {
         <div className="flex flex-wrap gap-2" aria-live="polite">
           <span className="status" data-connected={api === "Connected"}>API · {api}</span>
           <span className="status" data-connected={activity === "Connected"}>WebSocket · {activity}</span>
+          {!developer && <button className="status" onClick={() => setDeveloper(true)}>Developer Console</button>}
         </div>
       </header>
-      <Workspace />
+      {developer ? <DeveloperConsole close={() => setDeveloper(false)} /> : <Workspace />}
     </>
   );
 }

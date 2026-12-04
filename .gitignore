@@ -11,6 +11,7 @@ kaggle.json
 /workspace/dspm/
 /workspace/llm/
 /workspace/workflows/
+/workspace/observability/
 *.pem
 *.key
 __pycache__/
