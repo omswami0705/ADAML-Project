@@ -6,6 +6,7 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("adaml", {
   startup: (retry) => ipcRenderer.invoke("adaml:startup", retry),
+  exports: (operation, run, id, input) => ipcRenderer.invoke("adaml:exports", operation, run, id, input),
   health: () => ipcRenderer.invoke("adaml:health"),
   socketUrl: () => ipcRenderer.invoke("adaml:socket-url"),
   inspectRuns: () => ipcRenderer.invoke("adaml:inspection-runs"),

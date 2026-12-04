@@ -2,6 +2,7 @@
 interface Window {
   adaml?: {
     startup(retry?: boolean): Promise<{ stage: string; error: string; logs: string; readiness?: { checks: Record<string, boolean> } }>;
+    exports(operation: string, run: string, id?: string, input?: unknown): Promise<unknown>;
     health(): Promise<boolean>;
     socketUrl(): Promise<string>;
     inspectRuns(): Promise<{ run_id: string; status: string }[]>;

@@ -2,7 +2,12 @@
  * Creates the sandboxed ADAML window and handles fixed loopback health and CSV requests.
  * The renderer receives only the operations exposed by the preload.
  */
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const { createWriteStream } = require("node:fs");
+const { rename, unlink } = require("node:fs/promises");
+const { randomUUID } = require("node:crypto");
 const { basename, join } = require("node:path");
 const { readFileSync } = require("node:fs");
 const { parseEnv } = require("node:util");
@@ -113,6 +118,49 @@ ipcMain.handle("adaml:workflow", async (event, operation, id, payload, interacti
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.detail?.message ?? `The local backend returned HTTP ${response.status}.`);
+  return result;
+});
+
+ipcMain.handle("adaml:exports", async (event, operation, run, exportId, input) => {
+  assertLocalRenderer(event);
+  if (typeof run !== "string" || !uuidPattern.test(run)) throw new Error("Invalid workflow ID.");
+  const root = "/api/workflows/" + run + "/exports";
+  const base = "http://127.0.0.1:" + port;
+  let path = root;
+  const options = { signal: AbortSignal.timeout(180000), redirect: "error" };
+  if (operation === "create") {
+    options.method = "POST";
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(input);
+    if (!options.body || options.body.length > 2000) throw new Error("Invalid export options.");
+  } else if (operation === "preview" || operation === "save") {
+    if (typeof exportId !== "string" || !uuidPattern.test(exportId)) throw new Error("Invalid export ID.");
+    path += "/" + exportId;
+    if (operation === "preview") {
+      if (!Number.isSafeInteger(input) || input < 0) throw new Error("Invalid file ID.");
+      path += "/files/" + input;
+    } else {
+      const { canceled, filePath } = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
+        defaultPath: "adaml-project.zip", filters: [{ name: "ZIP archive", extensions: ["zip"] }],
+      });
+      if (canceled || !filePath) return false;
+      const response = await fetch(base + path + "/download", options);
+      if (!response.ok || !response.body) throw new Error("The archive could not be downloaded.");
+      const staging = filePath + "." + randomUUID() + ".tmp";
+      try {
+        await pipeline(Readable.fromWeb(response.body), createWriteStream(staging, { flags: "wx" }));
+        await rename(staging, filePath);
+      } finally {
+        await unlink(staging).catch(() => {});
+      }
+      return true;
+    }
+  } else if (operation !== "list") {
+    throw new Error("Unsupported export operation.");
+  }
+  const response = await fetch(base + path, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message ?? "Export request failed.");
   return result;
 });
 

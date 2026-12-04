@@ -120,3 +120,11 @@ See the [workflow API reference](docs/WORKFLOW_API_REFERENCE.md) and [faculty de
 Open **Developer Console** from the desktop top bar, select a workflow, and inspect agent attempts, handoffs, lineage, state changes, and replay. To generate the faculty report and chart files, open `/api/inspection/runs/{run_id}/faculty` on the local backend.
 
 See the [Developer Console guide](docs/DEVELOPER_CONSOLE.md), [inspection API reference](docs/OBSERVABILITY_API_REFERENCE.md), and [faculty walkthrough](docs/FACULTY_DEMONSTRATION_GUIDE.md).
+
+## Export a standalone ML project
+
+Open a completed run and find **Standalone project export** in Live agent activity. Choose the optional files, then select **Generate ZIP**. Inspect generated text under **Generated files**, or use **Save ZIP** to choose a local destination. Uploaded CSV bytes are excluded by default. For provider data, the backend applies a conservative redistribution policy and retains source and license information.
+
+Extract the ZIP and open generated_project in VS Code. Create a Python 3.11 environment and install requirements.txt. Run python main.py evaluate for the original evaluation, python main.py predict --csv input.csv for predictions, or python main.py train --csv original.csv for retraining. If you included local deployment, start python -m uvicorn deployment:app --host 127.0.0.1. Load Joblib files only from exports you trust.
+
+See the [exported project guide](docs/EXPORTED_PROJECT_USER_GUIDE.md) and [validation guide](docs/PROJECT_VALIDATION.md).

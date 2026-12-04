@@ -3,6 +3,8 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { Activity as ActivityIcon, Check, Cpu, FlaskConical, GitBranch, ListChecks } from "lucide-react";
 import { label, type Candidate, type Evidence, type Pending, type Snapshot } from "../services/workflows";
 
+import { ProjectExport } from "./ProjectExport";
+
 const Chart = lazy(() => import("./RecordedChart"));
 const AGENTS = [
   ["requirements", "Requirements"], ["resource_analysis", "Resources"], ["dataset", "Dataset"],
@@ -201,6 +203,7 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
         <p>Static validation · {state.data.development.validation?.validation_status ?? "unavailable"}</p>
         <ul>{state.data.development.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
       </section>}
+      {!faculty && snapshot.overview.status === "completed" && <ProjectExport key={snapshot.overview.run_id} run={snapshot.overview.run_id} />}
       <section className="surface"><h3>Activity feed</h3>
         {!feed.length && <p className="muted">Waiting for recorded events.</p>}
         <ol className="feed">{feed.map(event => <li key={event.event_id}>

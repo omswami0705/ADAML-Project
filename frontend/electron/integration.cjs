@@ -35,14 +35,15 @@ app.whenReady().then(async () => {
   async function field(selector, value) {
     await execute("(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true })); })()");
   }
-  async function capture(name) {
-    fs.mkdirSync(screenshots, { recursive: true });
+  async function capture(name, phase) {
+    const folder = phase ? path.resolve("workspace/screenshots", phase) : screenshots;
+    fs.mkdirSync(folder, { recursive: true });
     await delay(300);
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         const image = await web.capturePage();
         if (image.isEmpty()) throw new Error("The captured frame is empty.");
-        fs.writeFileSync(path.join(screenshots, name + ".png"), image.toPNG());
+        fs.writeFileSync(path.join(folder, name + ".png"), image.toPNG());
         return;
       } catch (error) {
         if (attempt === 3) { console.warn("Screenshot unavailable for", name, error.message); return; }
@@ -64,6 +65,16 @@ app.whenReady().then(async () => {
       assert.ok(index >= 0);
       await execute("document.querySelectorAll('.history-row > button')[" + index + "].click()");
       await wait("document.querySelector('.dataset-profile tbody tr')", "Restored dataset");
+      if (process.env.ADAML_TEST_EXPORT === "1") {
+        await wait("document.querySelector('[aria-label=\"Standalone project export\"]')", "Export panel");
+        await click(".activity button", "Generate ZIP");
+        await wait("document.body.innerText.includes('Save ZIP')", "Generated ZIP");
+        await execute("Array.from(document.querySelectorAll('summary')).find(node => node.textContent === 'Generated files').click()");
+        await click(".activity button", "README.md");
+        await wait("document.body.innerText.includes('Extract the complete ZIP')", "Generated file preview");
+        await execute("document.querySelector('[aria-label=\"Standalone project export\"]').scrollIntoView()");
+        await capture("standalone-export", "phase11");
+      }
       await click("nav button", "Faculty mode");
       const chart = process.env.ADAML_TEST_GRAPH || "Evaluation chart";
       await click(".page button", chart);

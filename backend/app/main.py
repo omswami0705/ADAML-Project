@@ -19,6 +19,7 @@ from .api.status import router as status_router
 from .api.llm import router as llm_router
 from .api.workflows import router as workflow_router
 from .api.inspection import router as inspection_router
+from .api.exports import router as export_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
 from .dataset_engine.storage import DatasetError
@@ -73,6 +74,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(llm_router)
     app.include_router(workflow_router)
     app.include_router(inspection_router)
+    app.include_router(export_router)
+    app.state.export_jobs = set()
 
     @app.exception_handler(WorkflowError)
     async def workflow_error(_request: Request, error: WorkflowError):

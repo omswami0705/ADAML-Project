@@ -65,6 +65,13 @@ def test_upload_restart_resume_and_training(tmp_path):
         assert any(row["payload"]["field"] == "training_id" for row in trace["communications"])
         assert trace["state_history"] and trace["tools"] and trace["training"]["evaluation_report.json"]
         assert trace["artifacts"] and any(item["consumers"] for item in trace["artifacts"])
+        archive = client.post(f"/api/workflows/{run}/exports", json={})
+        assert archive.status_code == 201, archive.text
+        manifest = archive.json()
+        assert manifest["algorithm"] == state["data"]["selected_model"]["algorithm"]
+        assert not manifest["options"]["include_dataset"]
+        assert all(item["path"] != "data/raw/dataset.csv" for item in manifest["files"])
+        assert client.get(f"/api/workflows/{run}/exports/{manifest['export_id']}/download").content.startswith(b"PK")
         frames = client.get(f"/api/inspection/runs/{run}/replay?after=4&limit=3").json()
         assert [row["sequence_number"] for row in frames["frames"]] == [5, 6, 7]
         with client.websocket_connect(f"ws://127.0.0.1/ws?inspection_run_id={run}&after=4") as socket:
