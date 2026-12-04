@@ -21,6 +21,8 @@ app.whenReady().then(async () => {
   const web = window.webContents;
   const execute = source => web.executeJavaScript(source, true);
   const started = Date.now();
+  const finalCapture = process.env.ADAML_FINAL_CAPTURE === "1";
+  if (finalCapture) await capture("startup", "final");
   async function wait(source, description, timeout = 25000) {
     const deadline = Date.now() + timeout;
     do {
@@ -36,6 +38,7 @@ app.whenReady().then(async () => {
     await execute("(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true })); })()");
   }
   async function capture(name, phase) {
+    if (finalCapture) phase = "final";
     const folder = phase ? path.resolve("workspace/screenshots", phase) : screenshots;
     fs.mkdirSync(folder, { recursive: true });
     await delay(300);
@@ -74,6 +77,27 @@ app.whenReady().then(async () => {
         await wait("document.body.innerText.includes('Extract the complete ZIP')", "Generated file preview");
         await execute("document.querySelector('[aria-label=\"Standalone project export\"]').scrollIntoView()");
         await capture("standalone-export", "phase11");
+      }
+      if (finalCapture) {
+        await capture("workspace-1920x1080", "final");
+        for (const heading of ["Requirements", "Local resources", "Dataset recommendations", "Data engineering", "Model recommendations", "Evaluation"]) {
+          await execute("Array.from(document.querySelectorAll('.activity h3')).find(node => node.textContent.includes(" + JSON.stringify(heading) + "))?.scrollIntoView()");
+          await capture(heading.toLowerCase().replaceAll(" ", "-"), "final");
+        }
+        await click(".candidate button", "Explain suitability");
+        await wait("document.querySelector('.candidate .main-svg')", "Recorded SHAP chart");
+        await execute("document.querySelector('.candidate figure').scrollIntoView()");
+        await capture("shap-contributions", "final");
+        await click("nav button", "Developer Console");
+        await wait("document.querySelector('[aria-label=\"Inspection views\"]')", "Developer Console");
+        await capture("developer-console", "final");
+        await click("main nav button", "Agent communication");
+        await wait("document.querySelector('[aria-label=\"Observed agent handoffs\"]')", "Communication graph");
+        await capture("agent-communications", "final");
+        fs.mkdirSync(path.resolve("workspace/reports/final"), { recursive: true });
+        fs.writeFileSync(path.resolve("workspace/reports/final/desktop_measurements.json"), JSON.stringify({
+          connected_startup_ms: startupMs, renderer_cpu_processes: app.getAppMetrics().map(({ type, cpu, memory }) => ({ type, cpu, memory }))
+        }, null, 2));
       }
       await click("nav button", "Faculty mode");
       const chart = process.env.ADAML_TEST_GRAPH || "Evaluation chart";

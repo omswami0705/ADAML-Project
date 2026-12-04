@@ -128,3 +128,7 @@ Open a completed run and find **Standalone project export** in Live agent activi
 Extract the ZIP and open generated_project in VS Code. Create a Python 3.11 environment and install requirements.txt. Run python main.py evaluate for the original evaluation, python main.py predict --csv input.csv for predictions, or python main.py train --csv original.csv for retraining. If you included local deployment, start python -m uvicorn deployment:app --host 127.0.0.1. Load Joblib files only from exports you trust.
 
 See the [exported project guide](docs/EXPORTED_PROJECT_USER_GUIDE.md) and [validation guide](docs/PROJECT_VALIDATION.md).
+
+## Final release verification
+
+Run scripts/check_dependencies.ps1 for a Windows environment check and scripts/run_tests.ps1 for the backend and frontend test suites and production build. See the [release checklist](docs/RELEASE_CHECKLIST.md), [requirements matrix](docs/REQUIREMENTS_TRACEABILITY_MATRIX.md), and [faculty walkthrough](docs/faculty/FIVE_MINUTE_DEMO_SCRIPT.md). The recorded OpenML Iris faculty run is 9ec31d3d-c191-4bf3-97f1-7c77bc367aea. The selected DSPM uses proxy labels and is experimental.
