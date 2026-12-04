@@ -60,6 +60,41 @@ ipcMain.handle("adaml:inspection-run", (event, id) => {
   return inspect(`runs/${id}/snapshot`);
 });
 
+const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const desktopRoutes = {
+  history: ["GET", () => "/api/workflows"],
+  status: ["GET", (id) => `/api/workflows/${id}`],
+  snapshot: ["GET", (id) => `/api/inspection/runs/${id}/snapshot`],
+  start: ["POST", () => "/api/workflows/start"],
+  answer: ["POST", (id, interaction) => `/api/workflows/${id}/interactions/${interaction}/respond`],
+  cancel: ["POST", (id) => `/api/workflows/${id}/cancel`],
+  resume: ["POST", (id) => `/api/workflows/${id}/resume`],
+  retry: ["POST", (id) => `/api/workflows/${id}/retry`],
+  llm: ["GET", () => "/api/llm/status"],
+  providers: ["GET", () => "/api/datasets/providers/status"],
+  dspm: ["GET", () => "/api/dspm/models"],
+};
+
+ipcMain.handle("adaml:workflow", async (event, operation, id, payload, interaction) => {
+  assertLocalRenderer(event);
+  if (!Object.hasOwn(desktopRoutes, operation)) throw new Error("Unsupported desktop operation.");
+  if (["status", "snapshot", "answer", "cancel", "resume", "retry"].includes(operation)
+      && (typeof id !== "string" || !uuidPattern.test(id))) throw new Error("Choose a valid workflow.");
+  if (operation === "answer" && (typeof interaction !== "string" || !uuidPattern.test(interaction))) {
+    throw new Error("Choose an active interaction.");
+  }
+  const [method, path] = desktopRoutes[operation];
+  const body = method === "POST" && payload !== undefined ? JSON.stringify(payload) : undefined;
+  if (body && body.length > 12000) throw new Error("Workflow input exceeds the size limit.");
+  const response = await fetch(`http://127.0.0.1:${port}${path(id, interaction)}`, {
+    method, body, headers: body ? { "Content-Type": "application/json" } : undefined,
+    redirect: "error", signal: AbortSignal.timeout(35000),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.detail?.message ?? `The local backend returned HTTP ${response.status}.`);
+  return result;
+});
+
 async function datasetRequest(path, options) {
   const response = await fetch(`http://127.0.0.1:${port}/api/datasets/${path}`, {
     ...options,

@@ -30,10 +30,10 @@ function Communication({ links }: { links: Link[] }) {
   </svg></div>;
 }
 
-export function DeveloperConsole({ close }: { close: () => void }) {
+export function DeveloperConsole({ close, initialRun = "", replay = false }: { close: () => void; initialRun?: string; replay?: boolean }) {
   const [runs, setRuns] = useState<Run[]>([]);
-  const [run, setRun] = useState("");
-  const [view, setView] = useState<View>("overview");
+  const [run, setRun] = useState(initialRun);
+  const [view, setView] = useState<View>(replay ? "replay" : "overview");
   const [data, setData] = useState<Snapshot>({});
   const [fault, setFault] = useState("");
   const [step, setStep] = useState(0);

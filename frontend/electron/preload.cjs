@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld("adaml", {
   socketUrl: () => ipcRenderer.invoke("adaml:socket-url"),
   inspectRuns: () => ipcRenderer.invoke("adaml:inspection-runs"),
   inspectRun: (id) => ipcRenderer.invoke("adaml:inspection-run", id),
+  workflow: (operation, id, payload, interaction) => ipcRenderer.invoke("adaml:workflow", operation, id, payload, interaction),
   uploadCsv: (name, content) => ipcRenderer.invoke("adaml:upload-csv", name, content),
   confirmCsv: (id, task, target) => ipcRenderer.invoke("adaml:confirm-csv", id, task, target),
 });
