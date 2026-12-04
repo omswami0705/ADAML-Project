@@ -116,7 +116,7 @@ class DatasetEngine:
         self.trace(run_id, "search.started", "Searching dataset providers.", started=started)
         self.snapshot(run_id, "input", source)
         self.snapshot(run_id, "search_queries", generated)
-        key = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps({"requirements": source, "queries": generated}, sort_keys=True).encode()).hexdigest()
         cached = self.cache.get("search", key, fresh=True) if not request.refresh else None
 
         async def search_one(name, provider):

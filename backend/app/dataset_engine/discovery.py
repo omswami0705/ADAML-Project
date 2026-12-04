@@ -21,7 +21,10 @@ def words(value):
 def queries(requirements: Requirements):
     statement = " ".join(re.findall(r"[^\W_]+", requirements.problem_statement.casefold()))
     short = " ".join(token for token in statement.split() if token not in STOP)
+    topic = set(statement.split())
+    churn = {"customer", "telecom"} <= topic and bool({"leave", "churn", "cancel"} & topic)
     candidates = [
+        *(("Telco-Customer-Churn", "churn") if churn else ()),
         " ".join(filter(None, (requirements.domain, requirements.target, requirements.geography))),
         short,
         requirements.domain or requirements.target or requirements.characteristics or " ".join(requirements.expected_features[:2]),

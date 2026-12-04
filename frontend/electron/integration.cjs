@@ -7,10 +7,12 @@ const os = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
 const csv = process.env.ADAML_TEST_CSV;
 const discoveredRun = process.env.ADAML_DISCOVERY_RUN;
+const recovery = process.env.ADAML_TEST_RECOVERY === "1";
+const liveBinary = process.env.ADAML_LIVE_BINARY === "1";
 const replayRun = process.env.ADAML_REPLAY_RUN;
 const task = process.env.ADAML_TEST_TASK || "multiclass_classification";
 const target = process.env.ADAML_TEST_TARGET || "class";
-const scenario = discoveredRun ? "discovery" : task;
+const scenario = liveBinary ? "live-binary" : discoveredRun ? "discovery" : task;
 const screenshots = path.resolve("workspace/screenshots/phase10");
 const reports = path.resolve("workspace/reports/phase10");
 app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "adaml-phase10-")));
@@ -26,7 +28,7 @@ app.whenReady().then(async () => {
   async function wait(source, description, timeout = 25000) {
     const deadline = Date.now() + timeout;
     do {
-      if (await execute("Boolean(" + source + ")").catch(() => false)) return;
+      if (await execute("Promise.resolve(" + source + ").then(Boolean)").catch(() => false)) return;
       await delay(220);
     } while (Date.now() < deadline);
     throw new Error(description + " timed out: " + (await execute("document.body.innerText")).slice(-2400));
@@ -56,6 +58,15 @@ app.whenReady().then(async () => {
   }
   try {
     await wait("document.querySelectorAll('.connection-dot[data-connected=true]').length === 2", "Managed backend and WebSocket", 55000);
+    if (recovery) {
+      await execute(`(() => {
+        const sockets = [];
+        window.WebSocket = class extends WebSocket {
+          constructor(...args) { super(...args); sockets.push(this); }
+        };
+        window.trainingSockets = sockets;
+      })()`);
+    }
     const startupMs = Date.now() - started;
     assert.equal(await execute("document.querySelectorAll('.panel').length"), 3);
     window.setContentSize(1366, 768);
@@ -109,7 +120,42 @@ app.whenReady().then(async () => {
       app.quit();
       return;
     }
-    if (discoveredRun) {
+    if (liveBinary) {
+      await click("nav button", "Settings");
+      await execute("Array.from(document.querySelectorAll('label')).filter(node => ['Search public dataset providers','Use the latest compatible experimental DSPM when available'].includes(node.textContent.trim())).forEach(node => node.querySelector('input').click())");
+      await click("nav button", "Workspace");
+      await field("textarea", "I want to build a machine learning model that predicts whether a customer will leave a telecom company. I do not have a dataset.");
+      await click(".composer button", "Send");
+      await wait("document.querySelector('.question select')", "Churn requirements");
+      await field(".question select", "binary_classification");
+      await click(".question button", "Confirm requirements");
+      await wait("document.querySelector('.candidate') || document.body.innerText.includes('Approve synthetic demo data') || document.querySelector('.statusbar-end')?.textContent.includes('failed')", "Live OpenML ranking", 90000);
+      const liveId = await execute("window.adaml.workflow('history').then(items => items[0].run_id)");
+      const evidence = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(liveId) + ")");
+      fs.mkdirSync(path.resolve("workspace/reports/final"), { recursive: true });
+      fs.writeFileSync(path.resolve("workspace/reports/final/live_binary_discovery_test.json"), JSON.stringify({run_id: liveId, ...evidence.dspm}, null, 2));
+      const candidates = evidence.dspm?.candidates.filter(row => /churn/i.test(row.metadata.name) && row.compatibility.status === "compatible") ?? [];
+      assert.ok(candidates.length, "No compatible churn candidate was returned.");
+      await click(".candidate button", "Explain suitability");
+      await wait("document.querySelector('.candidate .main-svg')", "Churn SHAP");
+      await capture("live-churn-shap", "final");
+      const failures = [];
+      candidates.sort((a, b) => Number(b.metadata.dataset_id === "40701") - Number(a.metadata.dataset_id === "40701"));
+      for (const candidate of candidates) {
+        assert.ok(candidate.dspm_prediction?.additivity_error < 0.0001);
+        const pending = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(liveId) + ").then(run => run.state.pending)");
+        await wait("Array.from(document.querySelectorAll('.question select option')).some(option => option.value === " + JSON.stringify(candidate.id) + ")", "Selectable candidate");
+        await field(".question select", candidate.id);
+        await execute("document.querySelector('.question input[type=checkbox]').click()");
+        await click(".question button", "Use selected candidate");
+        await wait("window.adaml.workflow('snapshot'," + JSON.stringify(liveId) + ").then(run => Boolean(run.state.pending && run.state.pending.id !== " + JSON.stringify(pending.id) + "))", "Acquisition decision", 50000);
+        const updated = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(liveId) + ").then(run => run.state.pending)");
+        if (updated.kind === "preprocessing" || updated.kind === "training") break;
+        failures.push({ dataset_id: candidate.metadata.dataset_id, incident: updated.question, options: updated.options });
+        fs.writeFileSync(path.resolve("workspace/reports/final/live_binary_discovery_test.json"), JSON.stringify({ run_id: liveId, ...evidence.dspm, failures }, null, 2));
+        if (updated.kind !== "acquisition") break;
+      }
+    } else if (discoveredRun) {
       await click("nav button", "History");
       await wait("document.querySelector('.history-row > button')", "Saved discovery run");
       const index = await execute("window.adaml.workflow('history').then(items => items.findIndex(run => run.run_id === " + JSON.stringify(discoveredRun) + "))");
@@ -132,11 +178,11 @@ app.whenReady().then(async () => {
       await wait("document.querySelector('.dataset-profile tbody tr')", "Downloaded dataset preview", 45000);
     } else {
       assert.ok(csv && fs.existsSync(csv), "Set ADAML_TEST_CSV to a local test CSV.");
-      web.debugger.attach("1.3");
+      if (!web.debugger.isAttached()) web.debugger.attach("1.3");
       const { root } = await web.debugger.sendCommand("DOM.getDocument");
       const { nodeId } = await web.debugger.sendCommand("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file]" });
       await web.debugger.sendCommand("DOM.setFileInputFiles", { nodeId, files: [csv] });
-      web.debugger.detach();
+      if (!recovery) web.debugger.detach();
       await wait("document.querySelector('.dataset-profile tbody tr')", "Native CSV upload and preview");
       await field("textarea", "Run a local " + task.replaceAll("_", " ") + " project using the uploaded public dataset.");
       await click(".composer button", "Send");
@@ -149,7 +195,31 @@ app.whenReady().then(async () => {
     await wait("document.body.innerText.includes('Start local CPU training') || document.body.innerText.includes('Confirm preprocessing')", "Dataset validation and recommendations", 35000);
     if (await execute("document.body.innerText.includes('Confirm preprocessing')")) await click(".question button", "Confirm preprocessing");
     await wait("document.body.innerText.includes('Start local CPU training')", "Training confirmation");
+    const trainingRun = await execute("window.adaml.workflow('history').then(items => items[0].run_id)");
     await click(".question button", "Start local CPU training");
+    if (recovery) {
+      await wait("document.body.innerText.includes('Worker running')", "Active worker");
+      const before = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(trainingRun) + ")");
+      const matchedSocket = "window.trainingSockets.filter(socket => socket.url.includes(" + JSON.stringify(trainingRun) + "))";
+      const count = await execute(matchedSocket + ".length");
+      assert.ok(count >= 1);
+      await execute(matchedSocket + ".at(-1).close()");
+      await wait(matchedSocket + ".length > " + count, "Run-specific WebSocket reconnect");
+      const cursor = await execute("new URL(" + matchedSocket + ".at(-1).url).searchParams.get('after')");
+      assert.ok(Number(cursor) > 0);
+      if (web.debugger.isAttached()) web.debugger.detach();
+      await wait("document.querySelector('.statusbar-end')?.textContent.includes('completed')", "Post-disconnect training completion", 120000);
+      const after = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(trainingRun) + ")");
+      assert.equal(before.training_job.run_id, after.state.data.training_id);
+      const directory = path.resolve("workspace/reports/final");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "active_training_recovery_test.json"), JSON.stringify({
+        frontend_network_toggle: { run_id: trainingRun, training_id: after.state.data.training_id,
+          before_events: before.timeline.length, after_events: after.timeline.length, final_status: after.overview.status,
+          socket_close_directly_observed: true, replay_after: Number(cursor) },
+        electron_closure: "unverified", backend_interruption: "unverified",
+      }, null, 2));
+    }
     await wait("document.querySelector('.statusbar-end')?.textContent.includes('completed')", "Local training and evaluation", 120000);
     await click("nav button", "Faculty mode");
     await click(".page button", "Evaluation chart");
@@ -170,6 +240,7 @@ app.whenReady().then(async () => {
     await wait("document.querySelector('.dataset-profile tbody tr')", "Reopened project's saved dataset");
     await capture(scenario + "-reopened-project");
     fs.mkdirSync(reports, { recursive: true });
+    if (liveBinary) { await click(".activity button", "Generate ZIP"); await wait("document.body.innerText.includes('Save ZIP')", "Churn ZIP"); }
     const result = { runId, startupMs, elapsedMs: Date.now() - started, metrics: run.training["evaluation_report.json"].metrics,
       agentCommunications: run.communications.length, model: run.state.data.selected_model, artifacts: run.artifacts.length };
     fs.writeFileSync(path.join(reports, scenario + "-desktop.json"), JSON.stringify(result, null, 2));

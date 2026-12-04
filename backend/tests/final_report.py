@@ -29,6 +29,8 @@ def main():
     score = iris["dspm_prediction"]
     dspm = WORKSPACE / "dspm"
     model = dspm / "models" / score["model_version"]
+    live_file = phase10 / "live-binary-desktop.json"
+    live = read(live_file) if live_file.is_file() else None
     runs = read(phase10 / "end_to_end_test_results.json")["runs"]
     exports = read(phase11 / "export_integrity_report.json")
     consistency = read(phase11 / "prediction_consistency_report.json")
@@ -37,13 +39,15 @@ def main():
     verified = sum(line.endswith("Implemented and verified |") for line in requirements)
     gaps = [
         {"priority": "P1", "issue": "Independent DSPM labels are pending. Reviewed model readiness is blocked."},
-        {"priority": "P1", "issue": "Exact live binary discovery faculty scenario remains unverified."},
+
         {"priority": "P1", "issue": "Native Save ZIP dialog and active-fit cancellation/restart have no final desktop verification."},
         {"priority": "P2", "issue": "Kaggle credentials unavailable, SHAP waterfall and export cancellation/cleanup incomplete."},
         {"priority": "P2", "issue": "Matched before/after performance and peak backend memory were not measured."},
     ]
+    if live is None:
+        gaps.append({"priority": "P1", "issue": "Live binary discovery evidence is missing."})
     status = {"classification": "NOT READY", "scope": "Full Phase 12 release criteria",
-              "grouped_verified": verified, "grouped_total": len(requirements), "demo_run": discovery["run_id"]}
+              "grouped_verified": verified, "grouped_total": len(requirements), "demo_run": live["runId"] if live else discovery["run_id"], "backup_demo_run": discovery["run_id"]}
     test = {"backend_passed": args.backend_passed, "frontend_passed": args.frontend_passed,
             "failed": 0, "skipped": 0, "typescript": "passed", "production_build": "passed"}
     trace = read(phase11 / "project_generation_report.json")["discovery"]["manifest"]
@@ -75,6 +79,14 @@ def main():
             "export_checks": read(phase11 / "security_validation_report.json")},
         "release_readiness": status,
     }
+    payloads["regression_test_results"] = test
+    for name in ("independent_labeling_status", "dspm_independent_evaluation",
+                 "active_training_recovery_test", "live_binary_discovery_test"):
+        path = output / (name + ".json")
+        if path.is_file():
+            payloads[name] = read(path)
+    if live:
+        payloads["live_binary_discovery_test"]["completed_workflow"] = live
     for name, value in payloads.items():
         (output / f"{name}.json").write_text(json.dumps(value, indent=2), encoding="utf-8")
     figures = "".join(f'<figure><figcaption>{escape(path.stem)}</figcaption><img loading="lazy" '

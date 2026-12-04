@@ -19,9 +19,15 @@ from backend.app.ml_engine.engine import split
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live-binary", action="store_true")
+    args = parser.parse_args()
     workspace = Path("workspace").resolve()
     prior = json.loads((workspace / "reports/phase10/end_to_end_test_results.json").read_text(encoding="utf-8"))
-    report = workspace / "reports/phase11"
+    if args.live_binary:
+        prior = {"runs": {"live-binary": json.loads((workspace / "reports/phase10/live-binary-desktop.json").read_text(encoding="utf-8"))}}
+    report = workspace / ("reports/final/churn-export" if args.live_binary else "reports/phase11")
     report.mkdir(parents=True, exist_ok=True)
     evidence = {}
     app = create_app()
@@ -30,9 +36,14 @@ def main():
             run = result["runId"]
             started = monotonic()
             uri = f"/api/workflows/{run}/exports"
-            response = client.post(uri, json={"include_dataset": name != "discovery", "include_deployment": True, "include_trace": name == "discovery"})
-            assert response.status_code == 201, response.text
-            manifest = response.json()
+            if args.live_binary:
+                manifests = client.get(uri).json()
+                assert manifests, "Generate a ZIP in the desktop first."
+                manifest = manifests[-1]
+            else:
+                response = client.post(uri, json={"include_dataset": name != "discovery", "include_deployment": True, "include_trace": name == "discovery"})
+                assert response.status_code == 201, response.text
+                manifest = response.json()
             artifact_uri = f"{uri}/{manifest['export_id']}"
             assert client.get(artifact_uri + "/manifest").json() == manifest
             first_file = next(item for item in manifest["files"] if item["path"] == "main.py")

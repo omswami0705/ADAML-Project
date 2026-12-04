@@ -117,3 +117,29 @@ def test_synthetic_regression_and_clustering_with_retry(tmp_path, monkeypatch):
             wait(client, run, "completed")
             state = client.get(f"/api/workflows/{run}/state").json()
             assert state["data"]["evaluation"]["metrics"][metric] is not None
+
+
+def test_provider_download_failure_retains_dataset_choices():
+    import asyncio
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from backend.app.dataset_engine.providers import ProviderError
+    from backend.app.orchestrator.state import Answer, Input, Run
+
+    async def unavailable(*args, **kwargs):
+        raise ProviderError("Provider download unavailable.")
+
+    candidate = uuid4()
+    services = SimpleNamespace(ml=SimpleNamespace(workspace=None), datasets=SimpleNamespace(
+        select=lambda *args, **kwargs: None, download=unavailable,
+    ))
+    state = Run(
+        project_id=uuid4(), run_id=uuid4(), input=Input(prompt="Find churn data"),
+        answer=Answer(approved=True, candidate_id=candidate),
+        data={"requirements": {"problem_type": "binary_classification"},
+              "dataset_candidates": [{"id": str(candidate), "metadata": {"name": "churn"}}]},
+    )
+    result = asyncio.run(Agents(SimpleNamespace(state=services)).dataset(state))
+    assert result.interaction.kind == "acquisition"
+    assert result.interaction.options[0]["candidate_id"] == str(candidate)

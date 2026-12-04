@@ -1,6 +1,6 @@
 # Release requirements traceability matrix
 
-The rows group the Phase 12 acceptance areas. Verified coverage for this grouped matrix is 11/18. This is not a percentage of every individual instruction in the brief.
+The rows group the Phase 12 acceptance areas. Verified coverage for this grouped matrix is 12/18. This is not a percentage of every individual instruction in the brief.
 
 | ID | Requirement | Priority | Source | Evidence | Status |
 |---|---|---|---|---|---|
@@ -8,7 +8,7 @@ The rows group the Phase 12 acceptance areas. Verified coverage for this grouped
 | R2 | Eight agents and handoffs | Critical | `backend/app/agents/workflow_agents.py` | recorded discovery and workflow suite | Implemented and verified |
 | R3 | CSV upload and validation | Critical | `backend/app/api/datasets.py` | Phase 10 Windows task runs | Implemented and verified |
 | R4 | Live OpenML acquisition | Critical | `backend/app/dataset_engine/engine.py` | recorded Iris discovery | Implemented and verified |
-| R5 | Primary live binary discovery | Critical | `frontend/src/panels/Activity.tsx` | Iris replay covers multiclass only | Implemented but unverified |
+| R5 | Primary live binary discovery | Critical | `frontend/src/panels/Activity.tsx` | Live OpenML churn, local training and verified standalone predictions | Implemented and verified |
 | R6 | DSPM independently reviewed labels | Critical | `backend/app/dspm/model_registry.py` | dataset_statistics.json reports pending labels | Blocked |
 | R7 | DSPM experimental calculation and SHAP | Critical | `backend/app/dspm/model_explain.py` | Iris signed contributions and additivity | Implemented and verified |
 | R8 | All four local task types | Critical | `backend/app/ml_engine/engine.py` | Phase 10 real desktop scenarios | Implemented and verified |

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, JsonValue
 from ..api.ml import local_csv
 from ..dataset_engine.schemas import Download, Requirements as DatasetRequirements, SearchRequest, Synthetic
 from ..dataset_engine.storage import DatasetError
+from ..dataset_engine.providers import ProviderError
 from ..dspm.collection import record as catalog_record
 from ..dspm.embeddings import Embeddings, embedding_text
 from ..dspm.features import baseline, calculate
@@ -147,9 +148,9 @@ class Agents:
             try:
                 result = await engine.download(uuid5(NAMESPACE_URL, f"{state.run_id}:{answer.candidate_id}:download"),
                                 answer.candidate_id, Download(search_id=search_id, member=answer.member))
-            except DatasetError as error:
+            except (DatasetError, ProviderError) as error:
                 return pause(AgentName.DATASET, "acquisition", str(error),
-                                                          [{"member": name, "candidate_id": str(answer.candidate_id)} for name in error.details.get("files", [])]
+                                                          [{"member": name, "candidate_id": str(answer.candidate_id)} for name in getattr(error, "details", {}).get("files", [])]
                              or [{"candidate_id": row["id"], "name": row["metadata"]["name"]} for row in options])
             identifier = result["id"]
             target = target or result["metadata"].get("target_column")

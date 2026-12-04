@@ -224,3 +224,12 @@ def test_mocked_search_download_and_train(session, monkeypatch):
     assert any(event["operation"] == "dataset.download.progress" for event in events)
     assert (traces / search_id / "dataset/candidate_features.json").is_file()
     assert (traces / train_id / "events.jsonl").is_file()
+
+def test_telecom_departure_search_uses_dataset_catalog_term():
+    from backend.app.dataset_engine.discovery import queries
+    from backend.app.dataset_engine.schemas import Requirements
+
+    request = Requirements(problem_type="binary_classification", problem_statement=(
+        "I want to build a machine learning model that predicts whether a customer will leave a telecom company."
+    ))
+    assert queries(request)[:2] == ["telco-customer-churn", "churn"]
