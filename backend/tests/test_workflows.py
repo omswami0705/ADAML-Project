@@ -143,3 +143,20 @@ def test_provider_download_failure_retains_dataset_choices():
     result = asyncio.run(Agents(SimpleNamespace(state=services)).dataset(state))
     assert result.interaction.kind == "acquisition"
     assert result.interaction.options[0]["candidate_id"] == str(candidate)
+
+
+def test_guided_iris_suggests_target_and_trains_after_one_approval(tmp_path):
+    assert Agents.suggested_target("predict churn", ["Age", "Churn"], None) == "Churn"
+    assert Agents.suggested_target("predict a result", ["target", "label"], None) is None
+    with TestClient(create_app(Settings(workspace=tmp_path)), base_url="http://127.0.0.1") as client:
+        iris = load_iris(as_frame=True).frame.to_csv(index=False)
+        dataset = client.post("/api/datasets/upload?filename=iris.csv", content=iris, headers={"Content-Type": "text/csv"}).json()
+        run = client.post("/api/workflows/start", json={
+            "prompt": "Classify Iris species", "use_llm": False, "guided": True, "dataset_id": dataset["id"],
+        }).json()["run_id"]
+        wait(client, run, "waiting_for_user")
+        respond(client, run, "requirements", problem_type="multiclass_classification")
+        wait(client, run, "waiting_for_user")
+        assert client.get(f"/api/workflows/{run}/state").json()["data"]["dataset"]["target"] == "target"
+        respond(client, run, "preprocessing")
+        wait(client, run, "completed")

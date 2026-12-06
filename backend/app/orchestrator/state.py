@@ -17,6 +17,7 @@ class Input(BaseModel):
     dataset_id: UUID | None = None
     search: bool = False
     use_llm: bool = True
+    guided: bool = False
     customize_preview: bool = False
     optimize: bool = False
     dspm_model_id: UUID | None = None

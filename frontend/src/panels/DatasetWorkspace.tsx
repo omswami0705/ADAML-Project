@@ -9,7 +9,7 @@ const tasks = {
   clustering: "Clustering",
 };
 
-export function DatasetWorkspace({ onDataset, run, selected, validated }: { onDataset: (dataset: DatasetRecord) => void; run: string; selected?: string; validated: boolean }) {
+export function DatasetWorkspace({ onDataset, run, selected, validated, guided = false }: { onDataset: (dataset: DatasetRecord) => void; run: string; selected?: string; validated: boolean; guided?: boolean }) {
   const [data, setData] = useState<{ dataset: DatasetRecord; profile: DatasetProfile }>();
   const [column, setColumn] = useState("");
   const [task, setTask] = useState("");
@@ -107,7 +107,7 @@ export function DatasetWorkspace({ onDataset, run, selected, validated }: { onDa
             </label>)}
           </details>}
         </section>
-        <label className="block">Task
+        {!guided && <><label className="block">Task
           <select className="block w-full rounded border border-slate-700 p-1" value={task} onChange={(event) => setTask(event.target.value)}>
             <option value="">Choose a task</option>
             {Object.entries(tasks).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
@@ -122,7 +122,7 @@ export function DatasetWorkspace({ onDataset, run, selected, validated }: { onDa
         <button className="rounded border border-slate-500 px-3 py-1 disabled:opacity-50"
           disabled={busy || !task || (task !== "clustering" && !target)} onClick={() => void confirm()}>
           Confirm dataset
-        </button>
+        </button></>}
         {[...data.dataset.validation.errors, ...data.dataset.validation.warnings].slice(0, 10).map((message, index) => (
           <p key={index} className="break-words muted">{message}</p>
         ))}

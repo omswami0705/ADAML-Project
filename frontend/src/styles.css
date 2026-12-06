@@ -130,3 +130,13 @@ summary { cursor: pointer; color: var(--accent); }
 .history-details dt { color: var(--muted); font-size: .76rem; }
 .activity td[data-count], .activity th { padding: 4px 8px; border: 1px solid var(--border); text-align: right; }
 .activity td[data-count]:not([data-count="0"]) { color: var(--accent); font-weight: 650; }
+.guided-workspace { margin: 0 auto; max-width: 900px; padding: 1rem; }
+.guided-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; padding: 0; list-style: none; }
+.guided-steps li { padding: .65rem; border: 1px solid var(--border); border-radius: .5rem; color: var(--muted); }
+.guided-steps li[aria-current="step"] { color: var(--text); border-color: var(--accent); }
+.guided-steps span { font-weight: bold; margin-right: .25rem; }
+.guided-conversation .chat-log { max-height: 240px; }
+.workspace-switch { display: flex; justify-content: flex-end; padding: .5rem 1rem; }
+.workspace-host > .workspace { height: calc(100% - 42px); }
+.inspection-table { width: 100%; border-collapse: collapse; text-align: left; }
+.inspection-table th, .inspection-table td { border-bottom: 1px solid var(--border); padding: .55rem .65rem; vertical-align: top; }

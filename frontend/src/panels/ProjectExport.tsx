@@ -49,9 +49,9 @@ export function ProjectExport({ run }: { run: string }) {
 
   return <section className="surface stack" aria-label="Standalone project export">
     <h3>Standalone project export</h3>
-    {Object.entries(options).map(([name, value], index) => <label className="row-between" key={name}>{labels[index]}
+    <details><summary>Export options</summary>{Object.entries(options).map(([name, value], index) => <label className="row-between" key={name}>{labels[index]}
       <input type="checkbox" checked={value} onChange={event => setOptions({ ...options, [name]: event.target.checked })} />
-    </label>)}
+    </label>)}</details>
     <button className="button primary" disabled={running.current} onClick={() => void operate("create")}>Generate ZIP</button>
     {status && <p role="status">{status}</p>}
     {error && <p role="alert">{error}</p>}

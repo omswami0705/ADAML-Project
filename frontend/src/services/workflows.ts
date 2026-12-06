@@ -15,7 +15,7 @@ export type Candidate = {
 export type Pending = { id: string; agent: string; kind: string; question: string; options: Evidence[] };
 export type Event = { event_id: string; run_id: string; event_type: string; sequence_number: number; timestamp: string; agent_id: string; status?: string; message: string; payload?: Evidence };
 export type State = {
-  input: { prompt: string; optimize: boolean };
+  input: { prompt: string; guided?: boolean; optimize: boolean };
   pending?: Pending | null;
   interactions?: (Pending & { response?: Evidence })[];
   agents: Record<string, { status: string; activity?: string; seconds?: number }>;

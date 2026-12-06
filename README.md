@@ -132,3 +132,16 @@ See the [exported project guide](docs/EXPORTED_PROJECT_USER_GUIDE.md) and [valid
 ## Final release verification
 
 Run scripts/check_dependencies.ps1 for a Windows environment check and scripts/run_tests.ps1 for the backend and frontend test suites and production build. See the [release checklist](docs/RELEASE_CHECKLIST.md), [requirements matrix](docs/REQUIREMENTS_TRACEABILITY_MATRIX.md), and [faculty walkthrough](docs/faculty/FIVE_MINUTE_DEMO_SCRIPT.md). The recorded OpenML Iris faculty run is 9ec31d3d-c191-4bf3-97f1-7c77bc367aea. The selected DSPM uses proxy labels and is experimental.
+
+## Where to edit what
+
+| To change | Open |
+|---|---|
+| Guided steps and screen layout | [GuidedWorkspace.tsx](frontend/src/panels/GuidedWorkspace.tsx) |
+| Progress, confirmations and dataset recommendations | [Activity.tsx](frontend/src/panels/Activity.tsx) |
+| CSV upload and preview | [DatasetWorkspace.tsx](frontend/src/panels/DatasetWorkspace.tsx) |
+| Target detection and training approvals | [workflow_agents.py](backend/app/agents/workflow_agents.py) |
+| Dataset suitability features and explanations | [features.py](backend/app/dspm/features.py) and [model_explain.py](backend/app/dspm/model_explain.py) |
+| ZIP contents | [project_export.py](backend/app/project_export.py) |
+
+Saved datasets, models and reports live in workspace/. Start the desktop with scripts/start.ps1.

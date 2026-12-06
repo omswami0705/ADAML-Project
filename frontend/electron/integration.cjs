@@ -9,12 +9,13 @@ const csv = process.env.ADAML_TEST_CSV;
 const discoveredRun = process.env.ADAML_DISCOVERY_RUN;
 const restart = process.env.ADAML_TEST_RESTART;
 const restartEvidence = path.resolve("workspace/reports/final", "restart-" + restart + ".json");
+const guided = process.env.ADAML_TEST_GUIDED === "1";
 const recovery = process.env.ADAML_TEST_RECOVERY === "1";
 const liveBinary = process.env.ADAML_LIVE_BINARY === "1";
 const replayRun = process.env.ADAML_REPLAY_RUN;
 const task = process.env.ADAML_TEST_TASK || "multiclass_classification";
 const target = process.env.ADAML_TEST_TARGET || "class";
-const scenario = liveBinary ? "live-binary" : discoveredRun ? "discovery" : task;
+const scenario = guided ? "guided" : liveBinary ? "live-binary" : discoveredRun ? "discovery" : task;
 const screenshots = path.resolve("workspace/screenshots/phase10");
 const reports = path.resolve("workspace/reports/phase10");
 app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "adaml-phase10-")));
@@ -70,10 +71,14 @@ app.whenReady().then(async () => {
       })()`);
     }
     const startupMs = Date.now() - started;
+    assert.equal(await execute("document.querySelectorAll('.guided-steps li').length"), 4);
+    assert.equal(await execute("document.querySelector('.guided-steps [aria-current=step]').textContent.trim()"), "1 Describe the task");
+    await click(".workspace-switch button", "Advanced workspace");
     assert.equal(await execute("document.querySelectorAll('.panel').length"), 3);
     window.setContentSize(1366, 768);
     await capture("workspace-1366x768");
     window.setContentSize(1920, 1080);
+    if (guided) await click(".workspace-switch button", "Guided workspace");
     async function restore(runId) {
       await click("nav button", "History");
       await wait("document.querySelector('.history-row > button')", "History after restart");
@@ -114,6 +119,9 @@ app.whenReady().then(async () => {
       assert.ok(index >= 0);
       await execute("document.querySelectorAll('.history-row > button')[" + index + "].click()");
       await wait("document.querySelector('.dataset-profile tbody tr')", "Restored dataset");
+      await click(".workspace-switch button", "Guided workspace");
+      await wait("document.querySelector('.guided-steps [aria-current=step]')?.textContent.includes('Review and export') && document.body.innerText.includes('Generate ZIP')", "Guided review and export");
+      await click(".workspace-switch button", "Advanced workspace");
       if (process.env.ADAML_TEST_EXPORT === "1") {
         await wait("document.querySelector('[aria-label=\"Standalone project export\"]')", "Export panel");
         await click(".activity button", "Generate ZIP");
@@ -138,6 +146,7 @@ app.whenReady().then(async () => {
         await wait("document.querySelector('[aria-label=\"Inspection views\"]')", "Developer Console");
         await capture("developer-console", "final");
         await click("main nav button", "Agent communication");
+        await execute("Array.from(document.querySelectorAll('summary')).find(node => node.textContent === 'Agent communication graph').click()");
         await wait("document.querySelector('[aria-label=\"Observed agent handoffs\"]')", "Communication graph");
         await capture("agent-communications", "final");
         fs.mkdirSync(path.resolve("workspace/reports/final"), { recursive: true });
@@ -148,15 +157,18 @@ app.whenReady().then(async () => {
       if (process.env.ADAML_TEST_PROVENANCE === "1") {
         await click("nav button", "Developer Console");
         await wait("document.querySelector('[aria-label=\"Inspection views\"]')", "Developer Console");
+        assert.equal(await execute("document.querySelectorAll('[aria-label=\"Inspection views\"] button').length"), 10);
         await click("main nav button", "DSPM inspector");
+        await wait("document.body.innerText.includes('Dataset suitability: 73.75/100')", "Selected churn suitability");
+        await execute("Array.from(document.querySelectorAll('summary')).find(node => node.textContent === 'DSPM training provenance').click()");
         await wait("document.querySelector('[aria-label=\"Training label distribution\"]')", "Recorded training distribution");
         await capture("dspm-training-provenance", "final");
       }
-      await click("nav button", "Faculty mode");
+      await click("nav button", "Workspace");
       const chart = process.env.ADAML_TEST_GRAPH || "Evaluation chart";
-      await click(".page button", chart);
-      await wait("document.querySelector('.page .main-svg')", "Recorded " + chart);
-      await execute("document.querySelector('.page figure').scrollIntoView()");
+      await click(".workspace .activity button", chart);
+      await wait("document.querySelector('.workspace .activity .main-svg')", "Recorded " + chart);
+      await execute("document.querySelector('.workspace .activity figure').scrollIntoView()");
       await capture("replay-" + chart.toLowerCase().replaceAll(" ", "-"));
       console.log("Reopened " + replayRun + " and rendered " + chart);
       app.quit();
@@ -220,12 +232,20 @@ app.whenReady().then(async () => {
       await wait("document.querySelector('.dataset-profile tbody tr')", "Downloaded dataset preview", 45000);
     } else {
       assert.ok(csv && fs.existsSync(csv), "Set ADAML_TEST_CSV to a local test CSV.");
+      if (guided) {
+        await field("textarea", "Classify Iris species");
+        await click(".composer button", "Send");
+        await wait("document.querySelector('.question select')?.value === 'multiclass_classification'", "Suggested task");
+        await click(".question button", "Confirm requirements");
+        await wait("document.body.innerText.includes('Find a dataset')", "Choose data step");
+      }
       if (!web.debugger.isAttached()) web.debugger.attach("1.3");
       const { root } = await web.debugger.sendCommand("DOM.getDocument");
       const { nodeId } = await web.debugger.sendCommand("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file]" });
       await web.debugger.sendCommand("DOM.setFileInputFiles", { nodeId, files: [csv] });
       if (!recovery) web.debugger.detach();
       await wait("document.querySelector('.dataset-profile tbody tr')", "Native CSV upload and preview");
+      if (guided) { await click(".question button", "Use CSV"); } else {
       await field("textarea", "Run a local " + task.replaceAll("_", " ") + " project using the uploaded public dataset.");
       await click(".composer button", "Send");
       await wait("document.querySelector('.question select')", "Requirement clarification");
@@ -233,12 +253,19 @@ app.whenReady().then(async () => {
       if (task !== "clustering") await field(".question input", target);
       await capture(scenario + "-requirements-1920x1080");
       await click(".question button", "Confirm requirements");
+      }
     }
+    let trainingRun;
+    if (guided) {
+      await wait("document.body.innerText.includes('Predicting class')", "Automatic target");
+      await click(".question button", "Train model");
+    } else {
     await wait("document.body.innerText.includes('Start local CPU training') || document.body.innerText.includes('Confirm preprocessing')", "Dataset validation and recommendations", 35000);
     if (await execute("document.body.innerText.includes('Confirm preprocessing')")) await click(".question button", "Confirm preprocessing");
     await wait("document.body.innerText.includes('Start local CPU training')", "Training confirmation");
-    const trainingRun = await execute("window.adaml.workflow('history').then(items => items[0].run_id)");
+    trainingRun = await execute("window.adaml.workflow('history').then(items => items[0].run_id)");
     await click(".question button", "Start local CPU training");
+    }
     if (restart) {
       await wait("document.body.innerText.includes('Worker running')", "Active worker");
       const snapshot = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(trainingRun) + ")");
@@ -281,11 +308,12 @@ app.whenReady().then(async () => {
       }, null, 2));
     }
     await wait("document.querySelector('.statusbar-end')?.textContent.includes('completed')", "Local training and evaluation", 120000);
-    await click("nav button", "Faculty mode");
-    await click(".page button", "Evaluation chart");
-    await wait("document.querySelector('.page .main-svg')", "Rendered evaluation chart");
-    await execute("document.querySelector('.page figure').scrollIntoView()");
-    await capture(scenario + "-faculty-evaluation");
+    if (guided) await click(".workspace-switch button", "Advanced workspace");
+    await click("nav button", "Workspace");
+    await click(".workspace .activity button", "Evaluation chart");
+    await wait("document.querySelector('.workspace .activity .main-svg')", "Rendered evaluation chart");
+    await execute("document.querySelector('.workspace .activity figure').scrollIntoView()");
+    await capture(scenario + "-evaluation");
     const runId = discoveredRun || await execute("window.adaml.workflow('history').then(items => items[0].run_id)");
     const run = await execute("window.adaml.workflow('snapshot'," + JSON.stringify(runId) + ")");
     assert.equal(run.overview.status, "completed");

@@ -2,7 +2,7 @@
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 
-const titles = ["Conversation", "Live agent activity", "Dataset workspace"];
+const titles = ["Conversation", "Progress", "Dataset workspace"];
 const minimum = 18;
 const maximum = 35;
 

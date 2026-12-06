@@ -1,9 +1,10 @@
 /** Mounts the desktop shell and coordinates local preferences with persisted backend runs. */
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { History, LayoutDashboard, Plus, Settings2, Terminal, GraduationCap, Workflow } from "lucide-react";
+import { History, LayoutDashboard, Plus, Settings2, Terminal, Workflow } from "lucide-react";
 import { useConnection } from "./hooks/useConnection";
 import { useWorkflow } from "./hooks/useWorkflow";
+import { GuidedWorkspace } from "./panels/GuidedWorkspace";
 import { Workspace } from "./panels/Workspace";
 import { Conversation } from "./panels/Conversation";
 import { DatasetWorkspace } from "./panels/DatasetWorkspace";
@@ -15,9 +16,9 @@ import "./styles.css";
 const DeveloperConsole = lazy(() => import("./panels/DeveloperConsole").then(module => ({ default: module.DeveloperConsole })));
 const defaults = { light: false, search: false, use_llm: false, optimize: false, experimental: false };
 type Preferences = typeof defaults;
-type Page = "workspace" | "history" | "faculty" | "developer" | "settings";
+type Page = "workspace" | "history" | "developer" | "settings";
 const navigation = [
-  ["workspace", "Workspace", LayoutDashboard], ["history", "History", History], ["faculty", "Faculty mode", GraduationCap],
+  ["workspace", "Workspace", LayoutDashboard], ["history", "History", History],
   ["developer", "Developer Console", Terminal], ["settings", "Settings", Settings2],
 ] as const;
 
@@ -121,6 +122,7 @@ function Desktop() {
   const [error, setError] = useState("");
   const [project, setProject] = useState(0);
   const draft = useRef("");
+  const [advanced, setAdvanced] = useState(false);
   const [layout, setLayout] = useState(0);
   const { snapshot, error: evidenceError, refresh } = useWorkflow(run);
   useEffect(() => {
@@ -140,7 +142,7 @@ function Desktop() {
       const experimental = models.find(model => model.readiness !== "reviewed_evaluation");
       const result = await workflow<Run>("start", undefined, {
         ...(experimental ? { dspm_model_id: experimental.model_id, allow_experimental_dspm: true } : {}),
-        project_id: draft.current, prompt, use_llm: preferences.use_llm, optimize: preferences.optimize, search: preferences.search, dataset_id: dataset?.id ?? null,
+        project_id: draft.current, guided: !advanced, prompt, use_llm: preferences.use_llm, optimize: preferences.optimize, search: preferences.search, dataset_id: dataset?.id ?? null,
       });
       draft.current = "";
       setRun(result.run_id);
@@ -181,17 +183,20 @@ function Desktop() {
       <button className="button primary" disabled={busy} onClick={newProject}><Plus size={17} /> New project</button>
     </header>
     <div className="app-content">
-      <div className="workspace-host" hidden={page !== "workspace"}><Workspace key={project} resetToken={layout}>
+      <div className="workspace-host" hidden={page !== "workspace"}>
+        <div className="workspace-switch"><button className="button compact" onClick={() => setAdvanced(value => !value)}>
+          {advanced ? "Guided workspace" : "Advanced workspace"}
+        </button></div>
+        {advanced ? <Workspace key={project} resetToken={layout}>
         <Conversation snapshot={snapshot} busy={busy || (!!run && !snapshot && !evidenceError)} error={error || evidenceError} start={start} action={action} />
         <Activity key={run} snapshot={snapshot} dataset={dataset} busy={busy} submit={payload => void action("answer", payload)} />
         <DatasetWorkspace onDataset={setDataset} run={run} validated={Boolean(snapshot?.state.data.dataset)} selected={snapshot?.state.data.dataset?.id ?? snapshot?.state.data.requirements?.dataset_id ?? undefined} />
-      </Workspace></div>
+        </Workspace> : <GuidedWorkspace key={project} snapshot={snapshot} error={error || evidenceError}
+          conversation={<Conversation snapshot={snapshot} busy={busy || (!!run && !snapshot && !evidenceError)} error={error || evidenceError} start={start} action={action} />}
+          activity={<Activity guided key={run} snapshot={snapshot} dataset={dataset} busy={busy} submit={payload => void action("answer", payload)} />}
+          dataset={<DatasetWorkspace guided onDataset={setDataset} run={run} validated={Boolean(snapshot?.state.data.dataset)} selected={snapshot?.state.data.dataset?.id ?? snapshot?.state.data.requirements?.dataset_id ?? undefined} />}
+        />}</div>
       {page === "history" && <HistoryPage open={(id, destination) => { draft.current = ""; setRun(id); setDataset(undefined); setError(""); setProject(current => current + 1); setReplay(destination === "replay"); setPage(destination ? "developer" : "workspace"); }} />}
-      {page === "faculty" && <main className="page stack"><h2>Faculty demonstration</h2>
-        {!run && <button className="button" onClick={() => setPage("history")}>Choose a saved project</button>}
-        {evidenceError && <p role="alert">{evidenceError}</p>}
-        <Activity key={run} snapshot={snapshot} busy={false} submit={() => undefined} faculty />
-      </main>}
       {page === "settings" && <Settings preferences={preferences} update={setPreferences} api={api} resetLayout={() => setLayout(value => value + 1)} />}
       {page === "developer" && <Suspense fallback={<p role="status">Loading Developer Console…</p>}><DeveloperConsole initialRun={run} replay={replay} shared={snapshot} close={() => setPage("workspace")} /></Suspense>}
     </div>

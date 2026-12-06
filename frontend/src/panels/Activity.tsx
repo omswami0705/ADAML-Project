@@ -16,7 +16,7 @@ const pretty = (number?: number | null) => number == null ? "Unknown" : number.t
 const metricValues = (data: unknown) => Object.entries(data ?? {}).filter((entry): entry is [string, number] =>
   typeof entry[1] === "number" && Number.isFinite(entry[1]));
 
-export function CandidateCard({ candidate, choose, disabled }: { candidate: Candidate; choose?: (id: string) => void; disabled?: boolean }) {
+export function CandidateCard({ candidate, choose, disabled, simple = false }: { candidate: Candidate; choose?: (id: string) => void; disabled?: boolean; simple?: boolean }) {
   const [open, setOpen] = useState(false);
   const { dspm_prediction: prediction, preliminary_baseline: baseline, metadata, compatibility } = candidate;
   const values = prediction ? metricValues(prediction.aggregated_contributions).sort((a, b) => Math.abs(b[1])-Math.abs(a[1])).slice(0, 8) : [];
@@ -40,17 +40,24 @@ export function CandidateCard({ candidate, choose, disabled }: { candidate: Cand
       <pre>{JSON.stringify(prediction, null, 2)}</pre>
     </details>}
     {values.length > 0 && <button className="button compact" aria-expanded={open} onClick={() => setOpen(!open)}>
-      {open ? "Hide SHAP explanation" : "Explain suitability"}
+      {open ? "Hide explanation" : simple ? "Why this dataset?" : "Explain suitability"}
     </button>}
     {open && <Suspense fallback={<p>Loading chart…</p>}><Chart title="Recorded SHAP contributions" names={values.map(v => label(v[0]))} values={values.map(v => v[1])} /></Suspense>}
     {choose && <button className="button compact" disabled={disabled} onClick={() => choose(candidate.id)}>Select dataset</button>}
   </article>;
 }
 
-export function Question({ pending, dataset, busy, submit, candidate }: {
-  pending: Pending; dataset?: DatasetRecord; busy: boolean; submit: (decision: Evidence) => void; candidate: string;
+export function Question({ pending, dataset, busy, submit, candidate, guided = false, prediction, prompt = "" }: {
+  pending: Pending; dataset?: DatasetRecord; busy: boolean; submit: (decision: Evidence) => void; candidate: string; guided?: boolean; prediction?: string | null; prompt?: string;
 }) {
-  const [task, setTask] = useState("");
+  const [task, setTask] = useState(() => {
+    if (!guided) return "";
+    if (/\b(cluster|clustering|segment|segmentation)\b/i.test(prompt)) return "clustering";
+    if (/\b(regression|price|cost|revenue)\b/i.test(prompt)) return "regression";
+    if (/\b(binary|churn|whether|yes or no)\b/i.test(prompt)) return "binary_classification";
+    if (/\b(multiclass|multi-class|species)\b/i.test(prompt)) return "multiclass_classification";
+    return "";
+  });
   const [target, setTarget] = useState("");
   const [selected, setSelected] = useState("");
   const [terms, setTerms] = useState(false);
@@ -62,11 +69,11 @@ export function Question({ pending, dataset, busy, submit, candidate }: {
   const [selectedMember, setMember] = useState("");
   return <section className="surface question" aria-label="Pending question">
     <span className="tag warning">Your input is needed</span>
-    <h3>{pending.question}</h3>
+    <h3>{guided && pending.kind === "preprocessing" ? "Ready to train?" : pending.question}</h3>
     {pending.kind === "requirements" && <>
       <label>Problem type<select value={task} onChange={event => setTask(event.target.value)}>
         <option value="">Choose a task</option>{TASKS.map(item => <option key={item} value={item}>{label(item)}</option>)}</select></label>
-      {task !== "clustering" && <label>Target column, if known<input value={target} onChange={event => setTarget(event.target.value)} /></label>}
+      {!guided && task !== "clustering" && <label>Target column, if known<input value={target} onChange={event => setTarget(event.target.value)} /></label>}
       <button className="button primary" disabled={busy || !task} onClick={() => submit({ approved: true, problem_type: task,
         ...(task !== "clustering" && target.trim() ? { target: target.trim() } : {}), ...(dataset ? { dataset_id: dataset.id } : {}) })}>Confirm requirements</button>
     </>}
@@ -85,15 +92,21 @@ export function Question({ pending, dataset, busy, submit, candidate }: {
           onClick={() => submit({ approved: true, candidate_id: selected, ...(selectedMember ? { member: selectedMember } : {}) })}>Use selected candidate</button>}
         {(dataset || targets.length > 0) && <button className="button" disabled={busy || (!!targets.length && !target)}
           onClick={() => submit({ approved: true, dataset_id: dataset?.id ?? targets[0]?.dataset_id, ...(target ? { target } : {}) })}>Use CSV</button>}
-        {!choices.length && <button className="button" disabled={busy} onClick={() => submit({ approved: true, search: true })}>Search providers</button>}
+        {!choices.length && <button className="button" disabled={busy} onClick={() => submit({ approved: true, search: true })}>{guided ? "Find a dataset" : "Search providers"}</button>}
         {!choices.length && <button className="button" disabled={busy}
           onClick={() => submit({ approved: true, synthetic: true })}>Approve synthetic demo data</button>}
       </div>
     </>}
     {pending.options.flatMap(option => Array.isArray(option.issues) ? option.issues.map(String) : []).map(issue => <p role="alert" key={issue}>{issue}</p>)}
     {pending.kind === "preprocessing" && <>
-      <label className="check"><input type="checkbox" checked={dedupe} onChange={event => setDedupe(event.target.checked)} /> Remove exact duplicates before fitting</label>
-      <button className="button primary" disabled={busy} onClick={() => submit({ approved: true, preprocessing: { drop_duplicates: dedupe } })}>Confirm preprocessing</button>
+      {guided && prediction && <div>
+        <p>Predicting <strong>{prediction}</strong></p>
+        {!!targets.length && <details><summary>Change column</summary><select aria-label="Column to predict" value={target || prediction} onChange={event => setTarget(event.target.value)}>
+          {targets.map(option => <option key={String(option.target)}>{String(option.target)}</option>)}
+        </select></details>}
+      </div>}
+      <details open={!guided}><summary>Preprocessing options</summary><label className="check"><input type="checkbox" checked={dedupe} onChange={event => setDedupe(event.target.checked)} /> Remove exact duplicates before fitting</label></details>
+      <button className="button primary" disabled={busy} onClick={() => submit({ approved: true, preprocessing: { drop_duplicates: dedupe }, ...(target ? { target } : {}) })}>{guided ? "Train model" : "Confirm preprocessing"}</button>
     </>}
     {pending.kind === "training" && <button className="button primary" disabled={busy} onClick={() => submit({ approved: true })}>Start local CPU training</button>}
     {pending.kind === "resources" && <button className="button" disabled={busy} onClick={() => submit({ approved: true })}>Check resources again</button>}
@@ -110,8 +123,8 @@ function plotSeries(value: unknown, mode: "lines" | "markers") {
   });
 }
 
-export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
-  snapshot?: Snapshot; dataset?: DatasetRecord; busy: boolean; submit: (data: Evidence) => void; faculty?: boolean;
+export function Activity({ snapshot, dataset, busy, submit, faculty = false, guided = false }: {
+  snapshot?: Snapshot; dataset?: DatasetRecord; busy: boolean; submit: (data: Evidence) => void; faculty?: boolean; guided?: boolean;
 }) {
   const [candidate, setCandidate] = useState("");
   const [chart, setChart] = useState("");
@@ -127,12 +140,37 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
     ["Actual versus predicted", plotSeries(visuals?.actual_vs_predicted, "markers")],
     ["Cluster projection", plotSeries(visuals?.projection, "markers")],
   ] as const;
+  const firstPlot = plots.find(([, series]) => series.length > 0);
   const rawMatrix = visuals?.confusion_matrix as { x?: string[]; y?: string[]; z?: number[][] } | undefined;
   const comparisons = snapshot?.training?.["model_comparison.json"];
   const activeEvents = snapshot?.timeline ?? [];
   const latest = activeEvents.filter(event => event.event_type.startsWith("workflow.agent.")).at(-1);
   const feed = activeEvents.filter(event => !event.event_type.includes("state.changed")).slice(-18).reverse();
   const scores = candidates.flatMap(item => item.dspm_prediction ? [[item.metadata.name, item.dspm_prediction.displayed_suitability_score] as const] : []);
+  if (guided) return <div className="stack">
+    {state?.pending && <Question guided={state.input.guided} prompt={state.input.prompt} prediction={state.data.dataset?.target} key={state.pending.id} pending={state.pending} dataset={dataset} busy={busy} submit={submit} candidate={candidate} />}
+    {snapshot?.overview.status === "running" && !state?.pending && <section className="surface">
+      <h3>Progress</h3><p role="status">{snapshot.training_job?.status === "running" ? "Training your model…" : state?.data.dataset ? "Preparing your model…" : "Checking your project and data…"}</p>
+      <progress aria-label="Workflow in progress" />
+    </section>}
+    {state?.pending?.kind === "acquisition" && candidates.length > 0 && <section className="surface stack">
+      <h3>Dataset recommendations</h3>
+      {candidates.map(item => <CandidateCard key={item.id} candidate={item} simple choose={setCandidate} disabled={busy} />)}
+    </section>}
+    {snapshot?.overview.status === "completed" && <>
+      <section className="surface">
+        <h3>{label(state?.data.selected_model?.algorithm ?? "Evaluation")}</h3>
+        <dl className="metrics-grid">{metrics.slice(0, 4).map(([key, value]) => <div key={key}><dt>{label(key)}</dt><dd>{value.toFixed(4)}</dd></div>)}</dl>
+        {firstPlot && <Suspense fallback={<p>Loading evaluation chart…</p>}>
+          <Chart title={firstPlot[0]} series={firstPlot[1]} />
+        </Suspense>}
+      </section>
+      <ProjectExport run={snapshot.overview.run_id} />
+    </>}
+    {snapshot && <details className="surface"><summary>Technical details</summary>
+      <Activity snapshot={snapshot} busy={busy} submit={submit} faculty />
+    </details>}
+  </div>;
   return <div className="activity stack">
     <ol className="stepper" aria-label="Agent workflow">
       {AGENTS.map(([id, name], index) => {
@@ -147,7 +185,7 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
       <p>Describe a project to see agent decisions, dataset recommendations, and actual results here.</p></div> : <>
       {latest && <section className="surface active-agent"><GitBranch size={18} /><div><strong>{latest.message}</strong>
         <p className="muted">{label(latest.agent_id)} · {label(snapshot.overview.status)}</p></div></section>}
-      {!faculty && state?.pending && <Question key={state.pending.id} pending={state.pending} dataset={dataset} busy={busy} submit={submit} candidate={candidate} />}
+      {!faculty && state?.pending && <Question guided={state.input.guided} prompt={state.input.prompt} prediction={state.data.dataset?.target} key={state.pending.id} pending={state.pending} dataset={dataset} busy={busy} submit={submit} candidate={candidate} />}
       {requirements && <section className="surface"><h3><ListChecks size={16} /> Requirements</h3>
         <p>{requirements.project_title}</p><p className="muted">{requirements.problem_type && label(requirements.problem_type)} · Target {requirements.target_column ?? "pending or not applicable"}</p>
         {requirements.problem_statement && <p>{requirements.problem_statement}</p>}
@@ -204,13 +242,13 @@ export function Activity({ snapshot, dataset, busy, submit, faculty = false }: {
         <ul>{state.data.development.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
       </section>}
       {!faculty && snapshot.overview.status === "completed" && <ProjectExport key={snapshot.overview.run_id} run={snapshot.overview.run_id} />}
-      <section className="surface"><h3>Activity feed</h3>
+      <details className="surface"><summary>What happened</summary>
         {!feed.length && <p className="muted">Waiting for recorded events.</p>}
         <ol className="feed">{feed.map(event => <li key={event.event_id}>
           <time dateTime={event.timestamp}>{new Date(event.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
-          <div><strong>{event.message}</strong><small>{label(event.agent_id)}</small></div>
+          <div><strong>{event.event_type.endsWith(".started") ? "Started" : event.event_type.endsWith(".finished") ? "Finished" : "Updated"} {label(event.agent_id)}</strong></div>
         </li>)}</ol>
-      </section>
+      </details>
     </>}
   </div>;
 }

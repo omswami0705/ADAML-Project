@@ -1,6 +1,7 @@
 """Implement the eight ADAML stages by composing existing dataset, LLM and local ML services."""
 import asyncio
 import json
+import re
 from contextvars import ContextVar
 from time import monotonic
 from pathlib import Path
@@ -133,6 +134,20 @@ class Agents:
         resources.update(gpu=None, threads=min(2, resources["logical_cores"]), max_models=3, train_timeout_seconds=300)
         return AgentResult(updates={"resources": resources})
 
+    @staticmethod
+    def suggested_target(prompt, columns, declared):
+        if declared in columns:
+            return declared
+        def tokens(value):
+            return re.findall(r"[a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", value).lower())
+        goal = " " + " ".join(tokens(prompt)) + " "
+        names = [(column, " ".join(tokens(column))) for column in columns]
+        matches = [column for column, name in names if name and f" {name} " in goal]
+        if len(matches) == 1:
+            return matches[0]
+        conventional = [column for column, name in names if name in {"target", "label", "class", "outcome"}]
+        return conventional[0] if not matches and len(conventional) == 1 else None
+
     async def dataset(self, state):
         engine = self.app.state.datasets
         req, answer = state.data["requirements"], state.answer
@@ -188,6 +203,8 @@ class Agents:
         identifier = UUID(str(identifier))
         metadata = engine.record(identifier)
         target = None if task == ProblemType.CLUSTERING else target
+        if state.input.guided and task != ProblemType.CLUSTERING and not target:
+            target = self.suggested_target(state.input.prompt, metadata.get("possible_targets", []), metadata["metadata"].get("target_column"))
         if task != ProblemType.CLUSTERING and not target:
             return pause(AgentName.DATASET, "dataset", "Choose the target column.", [{"target": name, "dataset_id": str(identifier)} for name in metadata.get("possible_targets", [])],
                          requirements={**req, "dataset_id": str(identifier)})
@@ -195,7 +212,8 @@ class Agents:
                   DatasetRequirements(problem_type=task, target=target), True, sync=True)
         if not result["ready"]:
             return pause(AgentName.DATASET, "dataset", "The CSV failed validation. Select another dataset or correct the target.",
-                         [{"issues": result["validation"]["errors"], "dataset_id": str(identifier)}],
+                         [{"issues": result["validation"]["errors"], "dataset_id": str(identifier)},
+                          *([{"target": name, "dataset_id": str(identifier)} for name in metadata.get("possible_targets", [])] if state.input.guided and target else [])],
                          requirements={**req, "dataset_id": str(identifier)})
         return AgentResult(updates={"dataset": {"id": str(identifier), "path": result["relative_path"], "target": target}})
 
@@ -236,6 +254,18 @@ class Agents:
 
     async def data_engineering(self, state):
         planned = Preprocessing()
+        dataset = state.data["dataset"]
+        record = self.app.state.datasets.record(UUID(dataset["id"])) if state.input.guided else {}
+        if state.input.guided and dataset["target"] and state.answer and state.answer.target:
+            target = state.answer.target
+            if target != dataset["target"]:
+                validated = await self.call("managed CSV validation", self.app.state.datasets.confirm, UUID(dataset["id"]),
+                    DatasetRequirements(problem_type=state.data["requirements"]["problem_type"], target=target), True, sync=True)
+                if not validated["ready"]:
+                    return pause(AgentName.ENGINEERING, "preprocessing", "Choose a different column to predict.",
+                                 [{"target": name} for name in record.get("possible_targets", [])])
+                dataset = {**dataset, "target": target}
+                state.data["dataset"] = dataset
         profile = await self.call("CSV profile", inspect, self.ml_request(state), "profile", self.workspace, sync=True)
         profile.pop("preview", None)
         folder = self.folder(state, AgentName.ENGINEERING)
@@ -245,15 +275,15 @@ class Agents:
         summary = {key: profile.get(key) for key in ("rows", "column_count", "dtypes", "missing", "duplicates")}
         if state.answer is None:
             return pause(AgentName.ENGINEERING, "preprocessing", "Review the data profile and confirm preprocessing, or supply supported overrides.",
-                         [{"defaults": planned.model_dump(mode="json")}], profile=summary)
-        return AgentResult(updates={"profile": summary, "preprocessing": (state.answer.preprocessing or planned).model_dump(mode="json")})
+                         [{"defaults": planned.model_dump(mode="json")}, *([{"target": name} for name in record.get("possible_targets", [])] if dataset["target"] else [])], profile=summary)
+        return AgentResult(updates={**({"dataset": dataset, "guided_training_approved": True} if state.input.guided else {}), "profile": summary, "preprocessing": (state.answer.preprocessing or planned).model_dump(mode="json")})
 
     async def model_selection(self, state):
         models = await self.call("CPU estimator registry", inspect, self.ml_request(state), "recommend", self.workspace, sync=True)
         return AgentResult(updates={"models": models})
 
     async def training(self, state):
-        if state.answer is None:
+        if state.answer is None and not (state.input.guided and state.data.get("guided_training_approved")):
             return pause(AgentName.TRAINING, "training", "Confirm CPU training with the recommended candidates.",
                          [{"models": [row["name"] for row in state.data["models"]], "optimize": state.input.optimize}])
         manager = self.app.state.ml

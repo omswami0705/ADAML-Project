@@ -3,6 +3,8 @@ import { useEffect, useState } from "react";
 import { workflow } from "../services/workflows";
 import { useWorkflow } from "../hooks/useWorkflow";
 
+import { EventSummary, InspectionSummary, readable, type Inspection } from "./InspectionSummary";
+
 const views = [
   ["overview", "Workflow overview"], ["communications", "Agent communication"], ["agents", "Agent inspector"],
   ["state_history", "Shared state"], ["artifacts", "Artifact lineage"], ["decisions", "Decision inspector"],
@@ -13,7 +15,7 @@ const views = [
 type Run = { run_id: string; status: string };
 type Link = { source: string; target: string; count: number };
 type View = (typeof views)[number][0];
-type Snapshot = Partial<Record<View, unknown>> & { timeline?: unknown[]; communication_graph?: Link[]; state?: unknown };
+type Snapshot = Inspection & { communication_graph?: Link[] };
 
 function Communication({ links }: { links: Link[] }) {
   const names = [...new Set(links.flatMap(({ source, target }) => [source, target]))];
@@ -72,7 +74,8 @@ export function DeveloperConsole({ close, initialRun = "", replay = false, share
   }, [view, data.dspm]);
 
   const frames = data.timeline ?? [];
-  const current = view === "replay" ? frames[step] : data[view];
+  const position = Math.min(step, Math.max(0, frames.length - 1));
+  const current = view === "replay" ? frames[position] : data[view];
   return <main className="mx-auto max-w-7xl space-y-4 p-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 className="text-2xl font-semibold">Developer Console</h2>
@@ -93,24 +96,32 @@ export function DeveloperConsole({ close, initialRun = "", replay = false, share
         className={`rounded border px-3 py-2 text-sm ${view === id ? "border-blue-400 bg-blue-950" : "border-slate-700"}`}
         onClick={() => setView(id)}>{label}</button>)}
     </nav>
-    {view === "dspm" && <details open><summary>DSPM training provenance</summary>
+    <InspectionSummary key={run + view} view={view} data={data} />
+    {view === "dspm" && <details className="surface"><summary>DSPM training provenance</summary>
       {provenance?.training_data && <div aria-label="Training label distribution">
+        <p>{provenance.training_data.rows} training rows</p>
         {Object.entries(provenance.training_data.label_histogram).map(([bin, count]) => <div className="row-between" key={bin}>
           <span>{bin}–{Number(bin) + 9}</span><meter min={0} max={provenance.training_data!.rows} value={count} /> <span>{count}</span>
         </div>)}
       </div>}
-      <pre>{provenance === undefined ? "Loading recorded provenance…" : JSON.stringify(provenance, null, 2)}</pre>
+      {provenance?.unavailable && <p>{provenance.unavailable}</p>}
+      <details><summary>Training records</summary><pre>{JSON.stringify(provenance, null, 2)}</pre></details>
     </details>}
-    {view === "communications" && <Communication links={data.communication_graph ?? []} />}
-    {view === "replay" && frames.length > 0 && <label className="flex items-center gap-3">
-      Recorded event {step + 1} of {frames.length}
-      <input type="range" min={0} max={frames.length - 1} value={step} onChange={event => setStep(Number(event.target.value))} />
-    </label>}
-    {view === "state_history" && <details><summary>Current shared state</summary>
-      <pre className="max-h-80 overflow-auto whitespace-pre-wrap p-3 text-xs">{JSON.stringify(data.state ?? {}, null, 2)}</pre>
+    {view === "communications" && <details className="surface"><summary>Agent communication graph</summary>
+      <Communication links={data.communication_graph ?? []} />
     </details>}
-    <pre className="max-h-[70vh] overflow-auto rounded border border-slate-700 bg-slate-900 p-4 text-xs whitespace-pre-wrap">
-      {current == null ? "No recorded evidence is available for this view." : JSON.stringify(current, null, 2)}
-    </pre>
+    {view === "replay" && frames.length > 0 && <section className="surface stack">
+      <div className="flex items-center gap-3">
+        <button className="button" disabled={position === 0} onClick={() => setStep(position - 1)}>Previous</button>
+        <span aria-live="polite">Step {position + 1} of {frames.length}</span>
+        <button className="button" disabled={position === frames.length - 1} onClick={() => setStep(position + 1)}>Next</button>
+      </div>
+      <p><EventSummary event={frames[position]} /></p>
+    </section>}
+    <details key={view + run} className="surface"><summary>Raw details</summary>
+      <pre className="max-h-[70vh] overflow-auto p-4 text-xs whitespace-pre-wrap">
+        {current == null ? "No recorded evidence is available for this view." : JSON.stringify(view === "state_history" ? { current: data.state, changes: current } : current, null, 2)}
+      </pre>
+    </details>
   </main>;
 }

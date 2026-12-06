@@ -60,7 +60,7 @@ export function Conversation({ snapshot, busy, error, start, action }: {
     <form className="composer" onSubmit={event => { event.preventDefault(); void send(); }}>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status" className="muted">{notice}</p>}
-      {status && <p className="muted" role="status">{label(status)}{status === "waiting_for_user" && " · Answer in Live agent activity"}</p>}
+      {status && <p className="muted" role="status">{label(status)}{status === "waiting_for_user" && " · Answer in Progress"}</p>}
       <textarea aria-label="Project prompt" placeholder="Describe an ML project…" maxLength={3000} rows={3} value={draft}
         onChange={event => setDraft(event.target.value)} onKeyDown={event => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); }
