@@ -22,7 +22,7 @@ from ..ml_engine.engine import write_json
 from ..ml_engine.jobs import run_directory
 from ..schemas.project import ProblemType
 from ..tracing.writer import TraceEvent, TraceWriter
-from .discovery import assess, equivalence, features, queries
+from .discovery import assess, equivalence, features, queries, relevance_matches
 from .providers import Kaggle, OpenML, ProviderError
 from .schemas import Candidate, Metadata, Requirements
 from .storage import Cache, DatasetError, copy_bounded, file_hash, managed, materialize, save_reports
@@ -116,7 +116,7 @@ class DatasetEngine:
         self.trace(run_id, "search.started", "Searching dataset providers.", started=started)
         self.snapshot(run_id, "input", source)
         self.snapshot(run_id, "search_queries", generated)
-        key = hashlib.sha256(json.dumps({"requirements": source, "queries": generated}, sort_keys=True).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps({"requirements": source, "queries": generated, "relevance": 2}, sort_keys=True).encode()).hexdigest()
         cached = self.cache.get("search", key, fresh=True) if not request.refresh else None
 
         async def search_one(name, provider):
@@ -136,7 +136,7 @@ class DatasetEngine:
             groups = await asyncio.gather(*(search_one(name, provider) for name, provider in self.providers.items()))
             statuses = [status for status, _ in groups]
             records = [record for _, group in groups for record in group][:30]
-            shortlisted = [record for record in records if assess(record, requirements, self.limits).status != "incompatible"]
+            shortlisted = [record for record in records if relevance_matches(record, requirements) and assess(record, requirements, self.limits).status != "incompatible"]
             shortlisted.sort(key=lambda item: len(assess(item, requirements, self.limits).matches), reverse=True)
 
             async def enrich(item):
@@ -159,6 +159,10 @@ class DatasetEngine:
         rejected = []
         for item in details:
             decision = assess(item, requirements, self.limits)
+            if not relevance_matches(item, requirements):
+                rejected.append({"id": item.dataset_id, "provider": item.provider, "status": "incompatible",
+                                 "reasons": ["Catalog metadata does not establish relevance to the requested topic."]})
+                continue
             if decision.status == "incompatible":
                 rejected.append({"id": item.dataset_id, "provider": item.provider, **decision.model_dump()})
                 continue

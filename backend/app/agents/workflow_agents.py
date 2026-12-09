@@ -197,7 +197,9 @@ class Agents:
                                 "compatibility": row["compatibility"], "ranking_score": row.get("ranking_score")}
                                for row in options]
                 menu = [{"candidate_id": row["id"], "name": row["metadata"]["name"], "compatibility": row["compatibility"]} for row in options or []]
-                return pause(AgentName.DATASET, "acquisition", "Choose a listed dataset and confirm its terms, upload a CSV, or explicitly approve synthetic data.",
+                question = ("Choose a dataset and confirm its terms." if menu else
+                            "No relevant dataset was found. Upload a CSV or choose demo data.")
+                return pause(AgentName.DATASET, "acquisition", question,
                              menu, dataset_candidates=options or [])
             return pause(AgentName.DATASET, "dataset", "Upload a CSV and supply its dataset ID, request search, or explicitly approve synthetic data.")
         identifier = UUID(str(identifier))

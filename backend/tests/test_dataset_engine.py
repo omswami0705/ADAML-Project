@@ -96,7 +96,7 @@ def test_upload_errors_and_paths(session):
 def test_queries_compatibility_features_and_duplicates():
     requirements = Requirements(problem_statement="Predict iris species", domain="flowers", target="class",
                                 expected_features=["petal_length"], problem_type="multiclass_classification")
-    assert queries(requirements) == ["flowers class", "iris species", "flowers"]
+    assert queries(requirements)[:3] == ["flowers class", "iris species", "flowers"]
     metadata = OpenML.normalize({"did": 61, "name": "iris", "format": "ARFF", "file_id": 61,
                                 "quality": [{"name": "NumberOfClasses", "value": "3"}]})
     assert metadata.class_count == 3
@@ -233,3 +233,49 @@ def test_telecom_departure_search_uses_dataset_catalog_term():
         "I want to build a machine learning model that predicts whether a customer will leave a telecom company."
     ))
     assert queries(request)[:2] == ["telco-customer-churn", "churn"]
+
+
+def test_search_includes_catalog_names_for_common_goals():
+    for prompt, task, expected in (
+        ("I want to predict house prices", "regression", "house_prices"),
+        ("Group customers using clustering", "clustering", "mall_customers"),
+        ("Classify Iris species", "multiclass_classification", "iris"),
+        ("Predict a penguin species from measurements", "multiclass_classification", "penguin"),
+    ):
+        request = Requirements(problem_statement=prompt, problem_type=task)
+        assert expected in queries(request)
+
+
+def test_ride_fare_search_requires_topic_and_fare_evidence():
+    from backend.app.dataset_engine.discovery import relevance_matches
+
+    request = Requirements(
+        problem_statement="Develop a machine learning regression model to accurately predict Rapido ride fares "
+                          "based on trip distance, duration, time of day, traffic conditions, weather, demand surge, "
+                          "and vehicle category",
+        problem_type="regression",
+    )
+    assert queries(request)[:3] == ["rapido ride fares", "ride fare prediction", "taxi fare"]
+    for name in ("AI Developer Productivity Dataset", "Homicide Reports", "Human Development Report 2015",
+                 "Global Country Development & Prosperity Index", "Stack Overflow Developer Survey", "City Taxi Locations"):
+        item = Metadata(provider="kaggle", dataset_id="example/data", name=name)
+        assert not relevance_matches(item, request)
+    assert relevance_matches(Metadata(provider="kaggle", dataset_id="example/taxi-fare", name="Taxi fare prediction"), request)
+
+
+@pytest.mark.parametrize(("prompt", "task", "relevant", "unrelated"), [
+    ("Predict hotel cancellations using weather and dates", "binary_classification",
+     "Hotel cancellation bookings", "Historical weather and dates"),
+    ("Classify bird species based on body mass", "multiclass_classification",
+     "Bird species measurements", "Human body mass survey"),
+    ("Predict house prices using floor area", "regression",
+     "House sale price records", "Commercial floor area inventory"),
+    ("Cluster retail shoppers using transaction frequency", "clustering",
+     "Retail shopper purchases", "Network transaction frequency"),
+])
+def test_relevance_uses_prediction_goal_before_input_features(prompt, task, relevant, unrelated):
+    from backend.app.dataset_engine.discovery import relevance_matches
+
+    request = Requirements(problem_statement=prompt, problem_type=task)
+    assert relevance_matches(Metadata(provider="kaggle", dataset_id="owner/first", name=relevant), request)
+    assert not relevance_matches(Metadata(provider="kaggle", dataset_id="owner/second", name=unrelated), request)

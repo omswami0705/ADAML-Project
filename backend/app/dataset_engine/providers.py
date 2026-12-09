@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+from itertools import zip_longest
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import quote, urljoin, urlsplit
@@ -134,21 +135,25 @@ class OpenML(HttpProvider):
     async def search(self, queries, limit):
         found = {}
         names = list(dict.fromkeys(q for q in queries if q))
-        for query in names[:3]:
+        for query in names[:6]:
             try:
                 body = await self.json(f"{self.base}/data/list/data_name/{quote(query.replace(' ', '_'), safe='')}/limit/{limit}/status/active")
             except ProviderError as error:
                 if "timed out" in str(error) or "refused" in str(error):
+                    if found:
+                        break
                     raise
                 continue
             for item in body.get("data", {}).get("dataset", []):
                 candidate = self.normalize(item)
                 found[candidate.dataset_id] = candidate
+            if len(found) >= limit:
+                break
         if not found:
-            keywords = set().union(*(words(name) for name in names))
+            keywords = set().union(*(words(re.sub(r"[_-]+", " ", name)) for name in names))
             body = await self.json(f"{self.base}/data/list/limit/200/status/active")
             for item in body.get("data", {}).get("dataset", []):
-                if keywords & words(item.get("name")):
+                if keywords & words(re.sub(r"[_-]+", " ", item.get("name") or "")):
                     candidate = self.normalize(item)
                     found[candidate.dataset_id] = candidate
         return list(found.values())[:limit]
@@ -222,14 +227,24 @@ class Kaggle(HttpProvider):
 
     async def search(self, queries, limit):
         auth = self.authentication()
-        found = {}
+        pages = []
         for query in queries[:3]:
-            body = await self.json(f"{self.base}/list", params={"search": query, "fileType": "csv"}, **auth)
-            for entry in body if isinstance(body, list) else body.get("datasets", []):
-                item = self.normalize(entry)
-                found[item.dataset_id] = item
-                if len(found) >= limit:
-                    return list(found.values())
+            try:
+                body = await self.json(f"{self.base}/list", params={"search": query, "fileType": "csv"}, **auth)
+            except ProviderError:
+                if not pages:
+                    raise
+                break
+            entries = body if isinstance(body, list) else body.get("datasets", [])
+            pages.append(entries[:limit])
+        found = {}
+        for row in zip_longest(*pages):
+            for entry in row:
+                if entry is not None:
+                    item = self.normalize(entry)
+                    found.setdefault(item.dataset_id, item)
+                    if len(found) >= limit:
+                        return list(found.values())
         return list(found.values())
 
     async def metadata(self, item):

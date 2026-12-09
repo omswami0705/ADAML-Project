@@ -27,6 +27,8 @@ export function CandidateCard({ candidate, choose, disabled, simple = false }: {
       {prediction.readiness === "experimental" && <span className="tag warning"> Experimental</span>}</p>
       : baseline?.score != null ? <p>Rule-based baseline · {baseline.score.toFixed(2)} / 100</p>
       : <p className="muted">Suitability score unavailable</p>}
+    {(metadata.target_column == null || metadata.row_count == null || metadata.column_count == null) &&
+      <p className="muted">The provider supplied limited information. Review the downloaded data before training.</p>}
     {compatibility?.status && <p>{label(compatibility.status)}</p>}
     {!!compatibility?.reasons?.length && <ul className="muted">{compatibility.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
     <p className="muted">License {metadata.license ?? "unreported"}{metadata.dataset_id ? ` · ID ${metadata.dataset_id}` : ""}</p>

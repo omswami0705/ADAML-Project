@@ -6,6 +6,20 @@ from ..ml_engine.config import Limits
 from .schemas import Compatibility, FeatureVector, Metadata, Requirements
 
 STOP = set("a an the to using for predict whether will is of and dataset data model build from with".split())
+SEARCH_STOP = STOP | set("i want would like need find me please can could help have do not no machine learning train based on a someone customer company want my their".split())
+CATALOG_TERMS = (
+    ({"house", "housing", "home", "property"}, {"price", "prices", "value", "housing"}, ("house_prices", "house_sales", "california_housing")),
+    ({"iris", "flower", "flowers"}, {"iris", "species", "classify"}, ("iris",)),
+    ({"customer", "customers", "shopper", "shoppers"}, {"cluster", "clustering", "segment", "segmentation"}, ("mall_customers", "online_retail")),
+    ({"wine", "wines"}, {"wine", "wines"}, ("wine", "wine-quality-red")),
+)
+RELEVANCE_STOP = SEARCH_STOP | set(
+    "develop developer development regression classification clustering accurately end pipeline python "
+    "features feature based time day duration conditions category type model analysis prediction demand "
+    "using inputs columns rows records information example sample examples system create classify predict group".split()
+)
+FARE_WORDS = {"fare", "price", "pricing"}
+RIDE_WORDS = {"rapido", "ride", "cab", "taxi", "rideshare", "ridehailing", "uber", "lyft"}
 FEATURES = (
     "semantic_similarity", "problem_type_match", "target_match", "feature_overlap",
     "domain_match", "row_count", "column_count", "missing_value_ratio", "duplicate_ratio",
@@ -18,18 +32,49 @@ def words(value):
     return set(re.findall(r"[^\W_]+", (value or "").casefold())) - STOP
 
 
+def topic_words(value):
+    tokens = words(re.sub(r"[_-]+", " ", value or ""))
+    return {token[:-1] if len(token) >= 4 and token.endswith("s") and not token.endswith(("ss", "is", "us", "ies"))
+            else token for token in tokens - RELEVANCE_STOP}
+
+
+def objective(statement):
+    """Keep the outcome separate from the list of input features."""
+    return re.split(r"\b(?:using|based on|with features|from features|given)\b", statement, maxsplit=1, flags=re.I)[0]
+
+
+def relevance_matches(meta: Metadata, requirements: Requirements):
+    goal = topic_words(" ".join(filter(None, (objective(requirements.problem_statement), requirements.domain, requirements.target))))
+    evidence = topic_words(" ".join(filter(None, (meta.name, meta.dataset_id.split("/")[-1], meta.description,
+                                                  meta.target_column, *meta.feature_names))))
+    if goal & FARE_WORDS and goal & RIDE_WORDS:
+        return bool(evidence & FARE_WORDS and evidence & RIDE_WORDS)
+    target = topic_words(requirements.target) - {"target", "label", "class", "outcome"}
+    return bool(target & evidence) if target else not goal or bool(goal & evidence)
+
 def queries(requirements: Requirements):
     statement = " ".join(re.findall(r"[^\W_]+", requirements.problem_statement.casefold()))
     short = " ".join(token for token in statement.split() if token not in STOP)
     topic = set(statement.split())
+    aliases = [name for domain, intent, names in CATALOG_TERMS if topic & domain and topic & intent for name in names]
     churn = {"customer", "telecom"} <= topic and bool({"leave", "churn", "cancel"} & topic)
+    goal = topic_words(objective(statement))
+    focused = " ".join(token for token in objective(statement).split() if topic_words(token))
+    fare_search = (("rapido ride fares",) if "rapido" in goal else ())
+    if goal & FARE_WORDS and goal & RIDE_WORDS:
+        fare_search += ("ride fare prediction", "taxi fare")
+    else:
+        fare_search = ()
     candidates = [
+        *fare_search,
         *(("Telco-Customer-Churn", "churn") if churn else ()),
+        *(aliases if not (requirements.domain and requirements.target) else []),
         " ".join(filter(None, (requirements.domain, requirements.target, requirements.geography))),
-        short,
+        focused if not (requirements.domain and requirements.target) else short,
         requirements.domain or requirements.target or requirements.characteristics or " ".join(requirements.expected_features[:2]),
+        *[token for token in objective(statement).split() if topic_words(token) and len(token) > 2],
     ]
-    return list(dict.fromkeys(query.strip().casefold()[:120] for query in candidates if query.strip()))[:3] or ["tabular"]
+    return list(dict.fromkeys(query.strip().casefold()[:120] for query in candidates if query.strip()))[:6] or ["tabular"]
 
 
 def canonical(url):
