@@ -25,6 +25,7 @@ from ..dspm.schemas import Problem, utc
 from ..dataset_engine.schemas import Metadata
 from ..llm.schemas import Generate, Requirements, Task
 from ..llm.service import LLMError, requirement_checks
+from ..ml_engine.acceptance import from_prompt
 from ..ml_engine.config import EngineError, Limits, Preprocessing, Request
 from ..ml_engine.engine import inspect, write_json
 from ..ml_engine.jobs import run_directory
@@ -125,6 +126,7 @@ class Agents:
                "search": bool(config.search or (answer and answer.search))}
         validated = Requirements.model_validate({key: value for key, value in req.items() if key in Requirements.model_fields})
         req["checks"] = requirement_checks(validated, {"selected_dataset": bool(dataset)})
+        req["acceptance"] = from_prompt(state.input.prompt)
         return AgentResult(updates={"requirements": req})
 
     async def resource_analysis(self, state):
@@ -251,6 +253,7 @@ class Agents:
         return Request(dataset=local_csv(self.workspace, Path(dataset["path"])), target=dataset["target"],
                        problem_type=ProblemType(state.data["requirements"]["problem_type"]),
                        preprocessing=Preprocessing.model_validate(state.data.get("preprocessing", {})),
+                       acceptance=state.data["requirements"].get("acceptance", []),
                        optimize=state.input.optimize, models=[item["name"] for item in state.data.get("models", [])],
                        limits=Limits(threads=state.data["resources"]["threads"]))
 

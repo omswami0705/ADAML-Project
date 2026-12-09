@@ -2,7 +2,7 @@
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.metrics import (
-    accuracy_score, balanced_accuracy_score, calinski_harabasz_score, classification_report,
+    accuracy_score, average_precision_score, balanced_accuracy_score, calinski_harabasz_score, classification_report,
     confusion_matrix, davies_bouldin_score, f1_score, mean_absolute_error,
     mean_absolute_percentage_error, mean_squared_error, precision_score, r2_score,
     recall_score, roc_auc_score, roc_curve, silhouette_score,
@@ -25,8 +25,13 @@ def classify(target, predicted, probabilities, labels):
         "classification_report": classification_report(target, predicted, labels=indices, output_dict=True, zero_division=0),
         "roc_auc": None,
     }
+    if len(labels) == 2:
+        minority = int(np.argmin(matrix.sum(axis=1)))
+        metrics["minority_recall"] = matrix[minority, minority] / matrix[minority].sum()
     curves = []
     if probabilities is not None and len(np.unique(target)) == len(labels):
+        if len(labels) == 2:
+            metrics["pr_auc_average_precision"] = average_precision_score(target == minority, probabilities[:, minority])
         scores = probabilities[:, 1] if len(labels) == 2 else probabilities
         metrics["roc_auc"] = roc_auc_score(target, scores, multi_class="ovr", average="macro")
         for index in ([1] if len(labels) == 2 else indices[:12]):

@@ -169,10 +169,15 @@ export function InspectionSummary({ view, data }: { view: string; data: Inspecti
     {view === "training" && <>
       <h3>{model ? readable(model) : "No selected model recorded"}</h3>
       {evaluation?.split === "holdout" && <p>Measured on held-out data.</p>}
-      {validation && <p>{String(validation.selection_reason)}</p>}
+      {validation && <p><strong>{readable(validation.decision)}</strong> · {String(validation.selection_reason ?? "Pipeline validation")}</p>}
       {pipelines.some(item => item.suitability) && <Table columns={["Pipeline", "Validation", "Development metric", "Suitability / 100", "Time (s)", "Corrections"]} rows={pipelines.map(item =>
         [readable(item.model), readable(item.status), item.score?.toFixed(4) ?? "Unavailable", item.suitability?.score.toFixed(2) ?? "Unavailable",
           item.duration_seconds?.toFixed(2) ?? "Unavailable", item.corrections?.length ?? 0])} />}
+      {pipelines.some(item => item.suitability) && <details><summary>Pipeline suitability chart</summary>
+        <Suspense fallback={<p>Loading chart…</p>}><Chart title="Pipeline suitability out of 100"
+          names={pipelines.filter(item => item.suitability).map(item => readable(item.model))}
+          values={pipelines.flatMap(item => item.suitability ? [item.suitability.score] : [])} /></Suspense>
+      </details>}
       {validation && <details><summary>Pipeline validation evidence</summary><pre>{JSON.stringify(validation, null, 2)}</pre></details>}
       <Fields entries={metrics.slice(0, 3).map(([key, value]) => [readable(key), displayMetric(key, value)])} />
       {series.length > 0 && <Suspense fallback={<p>Loading chart…</p>}><Chart title={visuals?.roc ? "ROC curves" : visuals?.projection ? "Cluster projection" : "Actual versus predicted"} series={series} /></Suspense>}

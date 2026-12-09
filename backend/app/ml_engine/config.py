@@ -11,6 +11,10 @@ class EngineError(ValueError):
     """Report an actionable dataset or training error."""
 
 
+class AcceptanceFailure(EngineError):
+    """Mark an evaluated holdout as consumed and ineligible for retry."""
+
+
 class Cancelled(EngineError):
     """Signal cooperative cancellation from the local worker."""
 
@@ -44,6 +48,13 @@ class Preprocessing(BaseModel):
     select_k: int | None = Field(None, ge=1)
 
 
+class MetricConstraint(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    metric: Literal["accuracy", "balanced_accuracy", "f1_macro", "minority_recall", "roc_auc", "mae", "rmse", "r2", "silhouette"]
+    operator: Literal["min", "max"]
+    value: float
+
+
 class Request(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset: Path
@@ -54,6 +65,7 @@ class Request(BaseModel):
     optimize: bool = False
     preprocessing: Preprocessing = Field(default_factory=Preprocessing)
     limits: Limits = Field(default_factory=Limits)
+    acceptance: list[MetricConstraint] = Field(default_factory=list, max_length=12)
     parameters: dict[str, dict[str, JsonValue]] = Field(default_factory=dict)
 
 

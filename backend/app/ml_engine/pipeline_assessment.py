@@ -12,7 +12,7 @@ WEIGHTS = {"performance": .40, "generalization": .20, "resources": .15,
 def criteria(task, request, metric):
     return {"version": 1, "task": task, "target": request.target, "primary_metric": metric,
             "direction": "minimize" if metric == "rmse" else "maximize",
-            "minimum": None, "comparison": "development folds; final holdout excluded",
+            "constraints": [constraint.model_dump() for constraint in request.acceptance], "comparison": "development folds; final holdout excluded",
             "seed": request.limits.seed, "budget": request.limits.model_dump(), "weights": WEIGHTS}
 
 
@@ -44,8 +44,10 @@ def score(report, metric, baseline, budget):
     deviation = float(np.std(folds)) if folds else None
     performance = (baseline / (baseline + value) if baseline + value else .5) if metric == "rmse" else (
         (value + 1) / 2 if metric == "silhouette" else value)
+    resampling = report["validation"].get("resampling_adjusted_rand")
+    stability = max(0, float(np.mean(resampling))) if resampling else None
     parts = {"performance": performance,
-             "generalization": 1 / (1 + deviation / (abs(value) or 1)) if deviation is not None else None,
+             "generalization": 1 / (1 + deviation / (abs(value) or 1)) if deviation is not None else stability,
              "resources": max(0, 1 - report["duration_seconds"] / budget),
              "execution": 1,
              "interpretability": 1 if report["model"].startswith(("linear_", "logistic_", "decision_tree")) else .5}

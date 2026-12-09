@@ -18,10 +18,11 @@ from threadpoolctl import threadpool_limits
 from ..agents.base import AgentName
 from ..schemas.project import ProblemType
 from ..tracing.writer import Artifact, TraceEvent, TraceWriter
-from .config import EngineError, Preprocessing, Request
+from .config import AcceptanceFailure, EngineError, Preprocessing, Request
 from .data import CLASSIFICATION, clean_json, load_csv, profile, validate
 from .evaluation import classify, cluster_charts, regress
 from .models import recommend, registry
+from .acceptance import acceptance_checks, check
 from .pipeline_assessment import criteria, split_evidence, transformed
 from .preprocessing import build_pipeline, feature_report, validate_columns
 from .resources import enforce, snapshot
@@ -173,6 +174,13 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             write_json(output / "pipeline_acceptance.json", policy)
             write_json(output / "pipeline_split.json", partitions)
             if request.target in train.columns or partitions["overlap"]:
+                write_json(output / "pipeline_validation.json", {"decision": "rejected", "policy": policy,
+                    "partitions": partitions, "checks": [
+                        check("target_exclusion", "Target excluded from inputs", True, request.target not in train.columns,
+                              request.target not in train.columns, agent="data_engineering"),
+                        check("partition_overlap", "Partition overlap", 0, partitions["overlap"],
+                              partitions["overlap"] == 0, agent="data_engineering"),
+                    ]})
                 raise EngineError("Pipeline rejected because target or sample leakage was detected.")
 
             enter(AgentName.TRAINING, {"limits": request.limits.model_dump(), "optimize": request.optimize})
@@ -202,6 +210,11 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                 break
             write_json(output / "model_comparison.json", [candidate.report for candidate in candidates])
             if winner is None:
+                write_json(output / "pipeline_validation.json", {"decision": "rejected", "policy": policy,
+                    "partitions": partitions, "checks": [
+                        check("eligible_pipeline", "A pipeline is eligible for final evaluation", True, False, False,
+                              agent="training", action="Review candidate failures in model_comparison.json."),
+                    ]})
                 raise EngineError("No candidate produced a valid fitted model. See model_comparison.json.")
             rationale = f"Highest pipeline suitability score among candidates that passed development checks and refit"
             publish("model_selected", {"model": name, "rank": winner.report["rank"]}, decision=rationale)
@@ -234,19 +247,33 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                 pd.DataFrame({"row": train.index, "cluster": labels}).to_csv(artifacts / "cluster_assignments.csv", index=False)
             evaluation = {"split": "holdout" if test is not None else "in_sample", "metrics": metrics}
             write_json(output / "evaluation_report.json", evaluation)
-            write_json(output / "pipeline_validation.json", {
+            checks = [
+                check("target_exclusion", "Target excluded from inputs", True, request.target not in train.columns,
+                      request.target not in train.columns, agent="data_engineering"),
+                check("partition_overlap", "Partition overlap", 0, partitions["overlap"],
+                      partitions["overlap"] == 0 if test is not None else None, agent="data_engineering"),
+                check("finite_development_transforms", "Finite transformed features", True, True, True),
+                check("final_holdout", "Final holdout evaluated", True, test is not None, True if test is not None else None),
+                *acceptance_checks(request.acceptance, metrics),
+            ]
+            assessment = {
                 "policy": policy, "partitions": partitions, "selected_pipeline": winner.report["pipeline_id"],
                 "selection_reason": rationale, "selected_preprocessing": winner.report["preprocessing"],
-                "suitability": winner.report["suitability"], "evaluation": evaluation,
-                "checks": [
-                    {"id": "target_exclusion", "status": "PASS", "actual": request.target not in train.columns},
-                    {"id": "partition_overlap", "status": "PASS" if test is not None else "NOT_APPLICABLE",
-                     "actual": partitions["overlap"]},
-                    {"id": "finite_development_transforms", "status": "PASS"},
-                    {"id": "final_holdout", "status": "PASS" if test is not None else "NOT_APPLICABLE"},
-                    {"id": "user_performance_threshold", "status": "NOT_APPLICABLE"},
-                ],
-            })
+                "suitability": winner.report["suitability"], "evaluation": evaluation, "checks": checks,
+                "holdout_consumed": test is not None,
+            }
+            if any(item["status"] == "FAIL" for item in checks):
+                write_json(output / "pipeline_validation.json", {**assessment, "decision": "rejected"})
+                raise AcceptanceFailure("The final pipeline failed a required acceptance check. See pipeline_validation.json.")
+
+            charts["pipeline_suitability"] = {
+                "type": "bar", "x": [item.report["model"] for item in ranked],
+                "y": [item.report["suitability"]["score"] for item in ranked],
+            }
+            charts["pipeline_runtime"] = {
+                "type": "bar", "x": [item.report["model"] for item in candidates],
+                "y": [item.report["duration_seconds"] for item in candidates],
+            }
             charts["model_comparison"] = {
                 "type": "bar", "x": [item.report["model"] for item in ranked],
                 "y": [item.report["score"] for item in ranked], "metric": primary,
@@ -279,6 +306,9 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                     temporary_model.unlink()
                     raise EngineError("Saved model failed prediction consistency verification.")
                 os.replace(temporary_model, artifacts / "best_model.joblib")
+            checks.append(check("serialization", "Reloaded predictions match", True, specification.predicts,
+                                True if specification.predicts else None, agent="training"))
+            write_json(output / "pipeline_validation.json", {**assessment, "decision": "approved"})
             finish({"split": evaluation["split"], "artifact_count": len(list(artifacts.iterdir()))})
             return {"run_id": str(run_id), "selected_model": name, "evaluation": evaluation}
     except Exception as error:

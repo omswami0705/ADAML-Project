@@ -3,7 +3,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from time import monotonic
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import psutil
 from fastapi import HTTPException
@@ -288,6 +288,11 @@ class WorkflowManager:
         state = await self.state(identifier)
         if state.status != "failed" or state.retries >= 2 or self.status(identifier)["status"] != "failed":
             raise WorkflowError("This workflow has no retryable stage.")
+        if state.next_node == "training":
+            attempt = uuid5(NAMESPACE_URL, f"{state.run_id}:training:{state.retries}")
+            report = run_directory(self.workspace, attempt) / "pipeline_validation.json"
+            if report.is_file() and json.loads(report.read_text(encoding="utf-8")).get("holdout_consumed"):
+                raise WorkflowError("The final holdout was evaluated. Use a fresh independent dataset for another attempt.")
         self.launch(identifier, Command(resume=True))
 
     async def resume(self, identifier):

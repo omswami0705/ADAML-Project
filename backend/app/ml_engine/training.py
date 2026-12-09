@@ -7,9 +7,10 @@ import optuna
 import pandas as pd
 import psutil
 from sklearn.dummy import DummyClassifier, DummyRegressor
-from sklearn.metrics import f1_score, root_mean_squared_error
+from sklearn.metrics import adjusted_rand_score, f1_score, root_mean_squared_error
 from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 
+from .acceptance import check
 from .config import Cancelled, EngineError
 from .data import CLASSIFICATION
 from .evaluation import cluster
@@ -47,6 +48,8 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
         splits = list(cv.split(frame, target, groups if len(first) < len(frame) else None))
     else:
         folds, splits = None, []
+        rng = np.random.default_rng(limits.seed)
+        samples = [np.sort(rng.choice(len(frame), int(.8 * len(frame)), replace=False)) for _ in range(2)]
     primary = recommendations[0]["primary_metric"]
     baseline_scores = []
     for train, validation in splits:
@@ -106,14 +109,15 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
         except (ValueError, RuntimeError, TypeError, MemoryError) as error:
             failure = f"{type(error).__name__}: {error}" if isinstance(error, EngineError) else type(error).__name__
 
-        if best is None and preprocessing != request.preprocessing:
+        if best is None and request.preprocessing.scaling == "auto" and preprocessing.scaling != spec.scaling:
             previous = preprocessing
             preprocessing = request.preprocessing
-            correction = {"issue": failure, "agent": "data_engineering", "iteration": 1,
+            correction = {"parent_pipeline_id": name, "issue": failure, "agent": "data_engineering", "iteration": 1,
                           "before": previous.model_dump(), "after": preprocessing.model_dump()}
             try:
                 best = fit_score(initial)
                 correction["result"] = "re-evaluated"
+                correction["validation_score"] = best[0]
             except Cancelled:
                 raise
             except (ValueError, RuntimeError, TypeError, MemoryError) as error:
@@ -166,7 +170,25 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
             "trials": trials, "pipeline_id": name, "version": 1 + len(corrections),
             "preprocessing": preprocessing.model_dump(), "corrections": corrections,
             "rationale": recommendation.get("reason"), "baseline_fold_scores": baseline_scores,
+            "checks": [check("development_execution", "Development evaluation completed", True,
+                             failure if not valid else True, valid, agent="training")],
         }
+        if valid and target is None:
+            stability = []
+            for indices in samples:
+                checkpoint()
+                subset = frame.iloc[indices]
+                repeated = build_pipeline(subset, preprocessing, task,
+                                          spec.create(limits.seed, request.cluster_count, chosen), spec.scaling)
+                try:
+                    repeated.fit(subset)
+                    repeated_labels = repeated.named_steps["model"].labels_
+                    if len(np.unique(repeated_labels[repeated_labels != -1])) >= 2:
+                        stability.append(float(adjusted_rand_score(best[3][indices], repeated_labels)))
+                except (ValueError, RuntimeError, TypeError, MemoryError):
+                    continue
+            report["validation"]["resampling_adjusted_rand"] = stability
+        report["duration_seconds"] = monotonic() - started
         if valid:
             report["suitability"] = suitability(report, primary, baseline, limits.timeout_seconds)
         candidates.append(Candidate(report, best[2] if valid else None, best[3] if valid else None))

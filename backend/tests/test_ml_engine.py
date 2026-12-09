@@ -222,3 +222,45 @@ def test_pipeline_assessment_rejects_invalid_transforms_and_scores_available_evi
     assert result["components"]["generalization"] is None
     assert result["score"] == pytest.approx(sum(result["contributions"].values()))
     assert 0 < result["score"] <= 100
+
+
+def test_explicit_holdout_requirement_rejects_pipeline(tmp_path):
+    from sklearn.datasets import load_iris
+    from backend.app.ml_engine.acceptance import from_prompt
+    from backend.app.ml_engine.config import AcceptanceFailure
+
+    dataset = tmp_path / "iris.csv"
+    load_iris(as_frame=True).frame.to_csv(dataset, index=False)
+    request = Request(dataset=dataset, target="target", problem_type="multiclass_classification",
+                      models=["decision_tree_classifier"], acceptance=from_prompt("Accuracy at least 100%"))
+    with pytest.raises(AcceptanceFailure):
+        run(request, tmp_path)
+    report = next(tmp_path.glob("runs/*/pipeline_validation.json"))
+    result = json.loads(report.read_text(encoding="utf-8"))
+    assert result["decision"] == "rejected" and result["holdout_consumed"]
+    assert not (report.parent / "artifacts/best_model.joblib").exists()
+
+
+def test_controlled_scaling_fault_is_corrected_and_reevaluated(tmp_path, monkeypatch):
+    from sklearn.datasets import load_iris
+    from backend.app.ml_engine import training
+
+    source = tmp_path / "iris.csv"
+    load_iris(as_frame=True).frame.to_csv(source, index=False)
+    build = training.build_pipeline
+
+    def fail_robust(frame, preprocessing, *args):
+        if preprocessing.scaling == "robust":
+            raise ValueError("Controlled scaling failure")
+        return build(frame, preprocessing, *args)
+
+    monkeypatch.setattr(training, "build_pipeline", fail_robust)
+    result = run(Request(dataset=source, target="target", problem_type="multiclass_classification",
+                         models=["logistic_regression"]), tmp_path)
+    report = tmp_path / "runs" / result["run_id"] / "model_comparison.json"
+    [candidate] = json.loads(report.read_text(encoding="utf-8"))
+    [correction] = candidate["corrections"]
+    assert correction["before"]["scaling"] == "robust"
+    assert correction["after"]["scaling"] == "auto"
+    assert correction["validation_score"] == candidate["score"]
+    assert candidate["status"] == "validated"

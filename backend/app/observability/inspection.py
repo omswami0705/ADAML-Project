@@ -105,8 +105,11 @@ def build_snapshot(manager, store, run_id, state):
         worker_id = uuid5(NAMESPACE_URL, f"{run_id}:training:{state.retries}")
         worker_folder = run_directory(manager.workspace, worker_id)
         training_job = read_evidence(worker_folder / "status.json")
-    if state.data.get("training_id"):
-        training = run_directory(manager.workspace, UUID(state.data["training_id"]))
+    training_id = state.data.get("training_id")
+    if not training_id and training_job and training_job.get("status") == "failed":
+        training_id = str(worker_id)
+    if training_id:
+        training = run_directory(manager.workspace, UUID(training_id))
         metrics = {name: data for name in sorted(TRAINING) if (data := read_evidence(training / name)) is not None}
     llm = []
     root = folder / "llm"

@@ -4,6 +4,8 @@ from hashlib import sha256
 from html import escape
 from importlib.metadata import version
 import json
+import subprocess
+import sys
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
@@ -13,6 +15,8 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from pydantic import BaseModel, ConfigDict
 
 from .api.ml import local_csv
+from .ml_engine.data import load_csv
+from .ml_engine.engine import split
 from .ml_engine.jobs import run_directory
 
 
@@ -48,6 +52,12 @@ def create_export(workspace, state, request, options, record, trace=None):
     destination = managed(root, project / str(export_id))
     source = run_directory(root, UUID(state.data["training_id"]))
     csv = local_csv(root, Path(state.data["dataset"]["path"]))
+    dataset_hash = digest(csv)
+    split_report = managed(root, source / "pipeline_split.json")
+    if split_report.is_file():
+        recorded_hash = json.loads(split_report.read_text(encoding="utf-8")).get("dataset_sha256")
+        if recorded_hash and dataset_hash != recorded_hash:
+            raise ValueError("The source dataset changed since training.")
     metadata = record["metadata"]
     license_name = (metadata.get("license") or "").strip().lower()
     if options.include_dataset and metadata.get("provider") in {"openml", "kaggle"} and license_name not in {
@@ -87,7 +97,7 @@ def create_export(workspace, state, request, options, record, trace=None):
         config["dataset"] = "data/raw/dataset.csv"
         put("project_config.json", config)
         put("data/dataset_info.json", {
-            "included": options.include_dataset, "sha256": digest(csv),
+            "included": options.include_dataset, "sha256": dataset_hash,
             **{key: metadata.get(key) for key in ("name", "provider", "license", "source_url", "row_count", "column_count", "target_column")},
         })
         if options.include_dataset:
@@ -140,6 +150,40 @@ def create_export(workspace, state, request, options, record, trace=None):
         with ZipFile(archive) as zipped:
             if zipped.testzip() is not None:
                 raise ValueError("ZIP integrity validation failed.")
+            extracted = Path(temporary) / "verify"
+            zipped.extractall(extracted)
+        standalone = extracted / "generated_project"
+        def execute(*args):
+            try:
+                process = subprocess.run([sys.executable, "-E", str(standalone / "main.py"), *args],
+                                         cwd=standalone, capture_output=True, timeout=60, check=True)
+                return json.loads(process.stdout)
+            except (subprocess.SubprocessError, ValueError) as error:
+                raise ValueError("Independent export command failed.") from error
+
+        if execute("evaluate") != model["evaluation"]:
+            raise ValueError("Standalone evaluation differed from the recorded report.")
+        verification = {"evaluation": "passed", "prediction": "not_applicable"}
+        if model["sha256"]:
+            import joblib
+            if request.problem_type is None:
+                raise ValueError("Export verification requires a recorded task.")
+            frame, _ = load_csv(csv, request.limits)
+            development, *_ = split(frame, request.problem_type, request)
+            probe = Path(temporary) / "probe.csv"
+            development.iloc[:5].to_csv(probe, index=False)
+            fitted_model = joblib.load(fitted)
+            expected = fitted_model.predict(development.iloc[:5]).tolist()
+            actual = execute("predict", "--csv", str(probe))
+            if isinstance(expected[0], float):
+                import numpy as np
+                matched = np.allclose(expected, actual, rtol=1e-8, atol=1e-10)
+            else:
+                matched = expected == actual
+            if not matched:
+                raise ValueError("Standalone predictions differed from the fitted pipeline.")
+            verification.update(prediction="passed", probe_rows=len(expected))
+        manifest["standalone_verification"] = verification
         manifest.update(zip_bytes=archive.stat().st_size, zip_sha256=digest(archive))
         (work / "export_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         work.rename(destination)
