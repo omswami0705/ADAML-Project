@@ -81,6 +81,8 @@ def test_real_training_and_reports(tmp_path, task, models, metric):
     if metric == "silhouette":
         assert scores[metric] > 0.8
     directory = tmp_path / "runs" / result["run_id"]
+    assert (directory / "pipeline_validation.json").is_file()
+    assert (directory / "pipeline_split.json").is_file()
     comparisons = json.loads((directory / "model_comparison.json").read_text())
     assert sum(candidate["status"] == "validated" for candidate in comparisons) == 2
     assert sorted(candidate["rank"] for candidate in comparisons) == [1, 2]
@@ -133,6 +135,8 @@ def test_preprocessing_fold_boundaries_optuna_and_unseen_categories(tmp_path, mo
     result = run(request, tmp_path)
     assert len(records) == 10 and records[-1] == len(train) and max(records[:-1]) < len(train)
     directory = tmp_path / "runs" / result["run_id"]
+    assert (directory / "pipeline_validation.json").is_file()
+    assert (directory / "pipeline_split.json").is_file()
     comparison = json.loads((directory / "model_comparison.json").read_text())
     assert len(comparison[0]["trials"]) == 2
     assert all(trial["status"] == "COMPLETE" for trial in comparison[0]["trials"])
@@ -199,3 +203,22 @@ def test_configured_resource_budget(tmp_path):
     request = Request(dataset=path, problem_type=ProblemType.CLUSTERING, limits=Limits(max_memory_mb=1))
     with pytest.raises(EngineError, match="memory exceeds"):
         inspect(request, "recommend", tmp_path)
+
+
+def test_pipeline_assessment_rejects_invalid_transforms_and_scores_available_evidence():
+    from backend.app.ml_engine.pipeline_assessment import score, transformed
+
+    class BrokenPipeline:
+        def __getitem__(self, key):
+            return self
+
+        def transform(self, frame):
+            return np.full((len(frame), 1), np.nan)
+
+    with pytest.raises(ValueError, match="Nonfinite"):
+        transformed(BrokenPipeline(), [1, 2])
+    result = score({"score": .5, "validation": {}, "duration_seconds": 2, "model": "kmeans"},
+                   "silhouette", None, 20)
+    assert result["components"]["generalization"] is None
+    assert result["score"] == pytest.approx(sum(result["contributions"].values()))
+    assert 0 < result["score"] <= 100

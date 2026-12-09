@@ -145,3 +145,7 @@ Run scripts/check_dependencies.ps1 for a Windows environment check and scripts/r
 | ZIP contents | [project_export.py](backend/app/project_export.py) |
 
 Saved datasets, models and reports live in workspace/. Start the desktop with scripts/start.ps1.
+
+## Pipeline assessment
+
+New training runs record the candidate configurations, development-fold scores, baseline comparisons, and why the selected pipeline ranked first. Open Developer Console → Training and evaluation to inspect the results. See the [EPEOF guide](docs/EPEOF.md) for the scoring policy and validation scope.

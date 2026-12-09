@@ -6,6 +6,7 @@ import numpy as np
 import optuna
 import pandas as pd
 import psutil
+from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.metrics import f1_score, root_mean_squared_error
 from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 
@@ -13,6 +14,7 @@ from .config import Cancelled, EngineError
 from .data import CLASSIFICATION
 from .evaluation import cluster
 from .models import registry
+from .pipeline_assessment import score as suitability, transformed
 from .preprocessing import build_pipeline
 
 
@@ -46,6 +48,15 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
     else:
         folds, splits = None, []
     primary = recommendations[0]["primary_metric"]
+    baseline_scores = []
+    for train, validation in splits:
+        checkpoint()
+        dummy = DummyClassifier(strategy="most_frequent") if classification else DummyRegressor(strategy="mean")
+        dummy.fit(frame.iloc[train], target[train])
+        predicted = dummy.predict(frame.iloc[validation])
+        baseline_scores.append(float(f1_score(target[validation], predicted, average="macro", zero_division=0)
+                                     if classification else root_mean_squared_error(target[validation], predicted)))
+    baseline = float(np.mean(baseline_scores)) if baseline_scores else None
     candidates = []
     for recommendation in recommendations:
         checkpoint()
@@ -54,12 +65,17 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
         initial = recommendation["parameters"]
         started = monotonic()
         trials = []
+        preprocessing = request.preprocessing
+        if preprocessing.scaling == "auto":
+            preprocessing = preprocessing.model_copy(update={"scaling": "robust" if spec.scaling == "standard" else spec.scaling})
+        corrections = []
 
         def fit_score(params):
             checkpoint()
             if target is None:
-                pipeline = build_pipeline(frame, request.preprocessing, task, spec.create(limits.seed, request.cluster_count, params), spec.scaling)
+                pipeline = build_pipeline(frame, preprocessing, task, spec.create(limits.seed, request.cluster_count, params), spec.scaling)
                 pipeline.fit(frame)
+                transformed(pipeline, frame)
                 labels = pipeline.named_steps["model"].labels_
                 metrics = cluster(pipeline[:-1].transform(frame), labels, limits.seed)
                 return metrics[primary], metrics, pipeline, labels
@@ -67,9 +83,12 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
             scores = []
             for train, validation in splits:
                 checkpoint()
-                pipeline = build_pipeline(frame, request.preprocessing, task, spec.create(limits.seed, request.cluster_count, params), spec.scaling)
+                pipeline = build_pipeline(frame, preprocessing, task, spec.create(limits.seed, request.cluster_count, params), spec.scaling)
                 pipeline.fit(frame.iloc[train], target[train])
+                transformed(pipeline, frame.iloc[validation])
                 predictions = pipeline.predict(frame.iloc[validation])
+                if not np.isfinite(predictions).all():
+                    raise ValueError("Nonfinite predictions.")
                 score = (f1_score(target[validation], predictions, average="macro", zero_division=0)
                          if classification else root_mean_squared_error(target[validation], predictions))
                 scores.append(float(score))
@@ -86,6 +105,22 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
             raise
         except (ValueError, RuntimeError, TypeError, MemoryError) as error:
             failure = f"{type(error).__name__}: {error}" if isinstance(error, EngineError) else type(error).__name__
+
+        if best is None and preprocessing != request.preprocessing:
+            previous = preprocessing
+            preprocessing = request.preprocessing
+            correction = {"issue": failure, "agent": "data_engineering", "iteration": 1,
+                          "before": previous.model_dump(), "after": preprocessing.model_dump()}
+            try:
+                best = fit_score(initial)
+                correction["result"] = "re-evaluated"
+            except Cancelled:
+                raise
+            except (ValueError, RuntimeError, TypeError, MemoryError) as error:
+                correction["result"] = "unresolved"
+                correction["error"] = type(error).__name__
+            corrections.append(correction)
+            publish("pipeline_corrected", {"model": name, **correction})
 
         if request.optimize and spec.search:
             study = optuna.create_study(
@@ -128,14 +163,18 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
             "duration_seconds": monotonic() - started, "parameters": chosen,
             "process_rss_bytes": psutil.Process().memory_info().rss,
             "failure": None if valid else (failure or "Primary validation metric is undefined."),
-            "trials": trials,
+            "trials": trials, "pipeline_id": name, "version": 1 + len(corrections),
+            "preprocessing": preprocessing.model_dump(), "corrections": corrections,
+            "rationale": recommendation.get("reason"), "baseline_fold_scores": baseline_scores,
         }
+        if valid:
+            report["suitability"] = suitability(report, primary, baseline, limits.timeout_seconds)
         candidates.append(Candidate(report, best[2] if valid else None, best[3] if valid else None))
         publish("candidate_finished", {"model": name, "status": report["status"], "score": report["score"],
                                        "parameters": chosen, "failure": report["failure"]})
     ranked = sorted(
         (candidate for candidate in candidates if candidate.report["status"] == "validated"),
-        key=lambda candidate: candidate.report["score"] * (1 if primary == "rmse" else -1),
+        key=lambda candidate: -candidate.report["suitability"]["score"],
     )
     for index, candidate in enumerate(ranked, start=1):
         candidate.report["rank"] = index

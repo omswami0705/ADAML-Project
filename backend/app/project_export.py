@@ -107,6 +107,10 @@ def create_export(workspace, state, request, options, record, trace=None):
             (package / "reports/evaluation_report.html").write_text(
                 "<!doctype html><meta charset=utf-8><title>Evaluation</title><h1>Recorded evaluation</h1><pre>"
                 + escape(json.dumps(model["evaluation"], indent=2)) + "</pre>", encoding="utf-8")
+            for name in ("pipeline_validation.json", "pipeline_acceptance.json", "pipeline_split.json"):
+                report = managed(root, source / name)
+                if report.is_file():
+                    copy(report, "reports/" + name)
         if options.include_trace and trace:
             put("reports/execution_summary.json", {key: trace.get(key) for key in ("dspm", "communications", "artifacts", "statistics")})
         if options.include_notebook:

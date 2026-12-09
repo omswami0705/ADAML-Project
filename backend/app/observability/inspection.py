@@ -10,7 +10,7 @@ from ..agents.base import AgentName
 from ..ml_engine.jobs import run_directory
 from .store import public
 
-TRAINING = {"dataset_profile.json", "preprocessing_report.json", "feature_report.json", "training_report.json",
+TRAINING = {"pipeline_validation.json", "pipeline_acceptance.json", "pipeline_split.json", "dataset_profile.json", "preprocessing_report.json", "feature_report.json", "training_report.json",
             "model_recommendations.json", "model_comparison.json", "evaluation_report.json", "visualizations.json",
             "model_metadata.json", "results.json"}
 INSPECTABLE = {"input.json", "output.json", "execution.json", "execution_plan.json", "execution_statistics.json",

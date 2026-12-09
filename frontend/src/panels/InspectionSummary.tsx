@@ -115,6 +115,12 @@ export function InspectionSummary({ view, data }: { view: string; data: Inspecti
   const state = data.state?.data;
   const model = state?.selected_model?.algorithm;
   const evaluation = data.training?.["evaluation_report.json"];
+  const validation = data.training?.["pipeline_validation.json"];
+  const comparison = data.training?.["model_comparison.json"];
+  const pipelines = Array.isArray(comparison) ? comparison as {
+    model: string; status: string; score?: number; duration_seconds?: number;
+    suitability?: { score: number }; corrections?: { result: string }[];
+  }[] : [];
   const metrics = Object.entries((evaluation?.metrics ?? {}) as RecordData)
     .filter((entry): entry is [string, number] => typeof entry[1] === "number");
   const outcome = metrics.find(([key]) => key === "accuracy") ?? metrics[0];
@@ -163,6 +169,11 @@ export function InspectionSummary({ view, data }: { view: string; data: Inspecti
     {view === "training" && <>
       <h3>{model ? readable(model) : "No selected model recorded"}</h3>
       {evaluation?.split === "holdout" && <p>Measured on held-out data.</p>}
+      {validation && <p>{String(validation.selection_reason)}</p>}
+      {pipelines.some(item => item.suitability) && <Table columns={["Pipeline", "Validation", "Development metric", "Suitability / 100", "Time (s)", "Corrections"]} rows={pipelines.map(item =>
+        [readable(item.model), readable(item.status), item.score?.toFixed(4) ?? "Unavailable", item.suitability?.score.toFixed(2) ?? "Unavailable",
+          item.duration_seconds?.toFixed(2) ?? "Unavailable", item.corrections?.length ?? 0])} />}
+      {validation && <details><summary>Pipeline validation evidence</summary><pre>{JSON.stringify(validation, null, 2)}</pre></details>}
       <Fields entries={metrics.slice(0, 3).map(([key, value]) => [readable(key), displayMetric(key, value)])} />
       {series.length > 0 && <Suspense fallback={<p>Loading chart…</p>}><Chart title={visuals?.roc ? "ROC curves" : visuals?.projection ? "Cluster projection" : "Actual versus predicted"} series={series} /></Suspense>}
       {data.training?.["model_comparison.json"] && <details><summary>Model comparison</summary>

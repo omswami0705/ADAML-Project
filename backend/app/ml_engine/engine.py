@@ -1,4 +1,5 @@
 """Run local training, emit ADAML traces, and publish genuine evaluation and model artifacts."""
+import hashlib
 import json
 import os
 from importlib.metadata import version
@@ -17,10 +18,11 @@ from threadpoolctl import threadpool_limits
 from ..agents.base import AgentName
 from ..schemas.project import ProblemType
 from ..tracing.writer import Artifact, TraceEvent, TraceWriter
-from .config import EngineError, Request
+from .config import EngineError, Preprocessing, Request
 from .data import CLASSIFICATION, clean_json, load_csv, profile, validate
 from .evaluation import classify, cluster_charts, regress
 from .models import recommend, registry
+from .pipeline_assessment import criteria, split_evidence, transformed
 from .preprocessing import build_pipeline, feature_report, validate_columns
 from .resources import enforce, snapshot
 from .training import compare
@@ -164,6 +166,15 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             write_json(output / "model_recommendations.json", recommendations)
             finish({"candidates": [item["name"] for item in recommendations]})
 
+            policy = criteria(task, request, recommendations[0]["primary_metric"])
+            partitions = split_evidence(train, test, request)
+            with request.dataset.open("rb") as dataset_stream:
+                partitions["dataset_sha256"] = hashlib.file_digest(dataset_stream, "sha256").hexdigest()
+            write_json(output / "pipeline_acceptance.json", policy)
+            write_json(output / "pipeline_split.json", partitions)
+            if request.target in train.columns or partitions["overlap"]:
+                raise EngineError("Pipeline rejected because target or sample leakage was detected.")
+
             enter(AgentName.TRAINING, {"limits": request.limits.model_dump(), "optimize": request.optimize})
             candidates, ranked, primary = compare(train, y_train, task, request, recommendations, checkpoint, publish)
             specs = registry(task)
@@ -173,14 +184,16 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                 name = candidate.report["model"]
                 specification = specs[name]
                 pipeline = candidate.pipeline
+                selected_preprocessing = Preprocessing.model_validate(candidate.report["preprocessing"])
                 if y_train is not None:
                     try:
                         pipeline = build_pipeline(
-                            train, request.preprocessing, task,
+                            train, selected_preprocessing, task,
                             specification.create(request.limits.seed, request.cluster_count, candidate.report["parameters"]),
                             specification.scaling,
                         )
                         pipeline.fit(train, y_train)
+                        transformed(pipeline, train)
                     except (ValueError, RuntimeError, TypeError, MemoryError) as error:
                         candidate.report.update(status="refit_failed", failure=type(error).__name__)
                         publish("refit_failed", {"model": name}, error=type(error).__name__)
@@ -190,7 +203,7 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             write_json(output / "model_comparison.json", [candidate.report for candidate in candidates])
             if winner is None:
                 raise EngineError("No candidate produced a valid fitted model. See model_comparison.json.")
-            rationale = f"Highest-ranked fitted candidate by {primary}"
+            rationale = f"Highest pipeline suitability score among candidates that passed development checks and refit"
             publish("model_selected", {"model": name, "rank": winner.report["rank"]}, decision=rationale)
             elapsed = monotonic() - started
             write_json(output / "training_report.json", {
@@ -221,6 +234,19 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                 pd.DataFrame({"row": train.index, "cluster": labels}).to_csv(artifacts / "cluster_assignments.csv", index=False)
             evaluation = {"split": "holdout" if test is not None else "in_sample", "metrics": metrics}
             write_json(output / "evaluation_report.json", evaluation)
+            write_json(output / "pipeline_validation.json", {
+                "policy": policy, "partitions": partitions, "selected_pipeline": winner.report["pipeline_id"],
+                "selection_reason": rationale, "selected_preprocessing": winner.report["preprocessing"],
+                "suitability": winner.report["suitability"], "evaluation": evaluation,
+                "checks": [
+                    {"id": "target_exclusion", "status": "PASS", "actual": request.target not in train.columns},
+                    {"id": "partition_overlap", "status": "PASS" if test is not None else "NOT_APPLICABLE",
+                     "actual": partitions["overlap"]},
+                    {"id": "finite_development_transforms", "status": "PASS"},
+                    {"id": "final_holdout", "status": "PASS" if test is not None else "NOT_APPLICABLE"},
+                    {"id": "user_performance_threshold", "status": "NOT_APPLICABLE"},
+                ],
+            })
             charts["model_comparison"] = {
                 "type": "bar", "x": [item.report["model"] for item in ranked],
                 "y": [item.report["score"] for item in ranked], "metric": primary,
@@ -228,9 +254,9 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             write_json(output / "visualizations.json", charts)
             write_json(output / "feature_report.json", feature_report(pipeline, train))
             write_json(output / "preprocessing_report.json", {
-                "options": request.preprocessing.model_dump(), "duplicates_removed": len(frame) - usable_rows,
+                "options": selected_preprocessing.model_dump(), "duplicates_removed": len(frame) - usable_rows,
                 "training_outliers_removed": pipeline.removed_outliers_,
-                "effective_numeric_scaling": specification.scaling if request.preprocessing.scaling == "auto" else request.preprocessing.scaling,
+                "effective_numeric_scaling": specification.scaling if selected_preprocessing.scaling == "auto" else selected_preprocessing.scaling,
                 "correlation_threshold": 0.95, "correlated_training_features": correlated_features(train),
             })
             metadata = {
@@ -247,6 +273,11 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             if specification.predicts:
                 temporary_model = artifacts / "best_model.tmp"
                 joblib.dump(pipeline, temporary_model, compress=3)
+                loaded = joblib.load(temporary_model)
+                probe = train.iloc[:8]
+                if not np.array_equal(loaded.predict(probe), pipeline.predict(probe)):
+                    temporary_model.unlink()
+                    raise EngineError("Saved model failed prediction consistency verification.")
                 os.replace(temporary_model, artifacts / "best_model.joblib")
             finish({"split": evaluation["split"], "artifact_count": len(list(artifacts.iterdir()))})
             return {"run_id": str(run_id), "selected_model": name, "evaluation": evaluation}
