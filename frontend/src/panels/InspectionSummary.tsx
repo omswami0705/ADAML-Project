@@ -7,12 +7,21 @@ type RecordData = Record<string, unknown>;
 type Event = { timestamp: string; event_type: string; agent_id: string; message?: string; payload?: RecordData };
 type Attempt = { execution_id: string; evidence: Record<string, RecordData> };
 type Artifact = { id: string; reference: string; producer: string; fields?: string[]; consumers: { agent: string }[] };
+type Check = { id: string; name?: string; status: string };
 type Decision = { id: string; question: string; response?: RecordData };
 export type Inspection = Partial<Omit<WorkflowSnapshot, "state" | "timeline" | "dspm">> & {
-  state?: WorkflowSnapshot["state"] & { interactions?: Decision[] };
+  state?: WorkflowSnapshot["state"] & { interactions?: Decision[]; data?: {
+    correction_history?: {
+      iteration: number; detected_by: string; responsible_agent: string; status: string;
+      issue: { code: string; error: string; candidate_failures?: string;
+        candidates?: { model: string; score?: number; status: string }[] }; planned_stages: string[];
+      executions: { agent: string; status: string; execution_id: string }[];
+    }[];
+  } };
   timeline?: Event[]; communications?: Event[]; decisions?: Event[]; state_history?: Event[];
   agents?: Record<string, Attempt[]>; artifacts?: Artifact[];
   dspm?: { candidates?: Candidate[] };
+  experiments?: { system: string; total: number; completed: number; controlled_total: number; controlled_completed: number }[];
 };
 
 export function readable(value: unknown): string {
@@ -48,10 +57,10 @@ export function EventSummary({ event }: { event: Event }) {
     {typeof event.payload?.error === "string" && <p>{event.payload.error}</p>}</>;
 }
 
-function Fields({ entries }: { entries: [string, ReactNode][] }) {
+export function Fields({ entries }: { entries: [string, ReactNode][] }) {
   return <dl className="metrics-grid">{entries.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>;
 }
-function Table({ columns, rows }: { columns: string[]; rows: ReactNode[][] }) {
+export function Table({ columns, rows }: { columns: string[]; rows: ReactNode[][] }) {
   return rows.length ? <div className="overflow-auto"><table className="inspection-table">
     <thead><tr>{columns.map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
     <tbody>{rows.map((row, index) => <tr key={index}>{row.map((cell, column) => <td key={column}>{cell}</td>)}</tr>)}</tbody>
@@ -114,13 +123,22 @@ const descriptions: Record<string, string> = {
 export function InspectionSummary({ view, data }: { view: string; data: Inspection }) {
   const state = data.state?.data;
   const model = state?.selected_model?.algorithm;
+  const corrections = state?.correction_history ?? [];
   const evaluation = data.training?.["evaluation_report.json"];
   const validation = data.training?.["pipeline_validation.json"];
   const comparison = data.training?.["model_comparison.json"];
   const pipelines = Array.isArray(comparison) ? comparison as {
-    model: string; status: string; score?: number; duration_seconds?: number;
-    suitability?: { score: number }; corrections?: { result: string }[];
+    model: string; status: string; rank?: number; selected?: boolean; score?: number; duration_seconds?: number; checks?: Check[];
+    resource_measurements?: { process_peak_working_set_bytes_so_far?: number };
+    validation?: { resampling_adjusted_rand?: number[] };
+    suitability?: { score: number; contributions?: Record<string, number>; components?: Record<string, number>; weights?: Record<string, number> }; corrections?: { result: string }[];
   }[] : [];
+  const pipelineChecks = [...new Map(pipelines.flatMap(pipeline => (pipeline.checks ?? []).map(check => [check.id, check] as const))).values()];
+  const savedCharts = data.training?.["visualizations.json"] as {
+    precision_recall?: { name?: string; x: number[]; y: number[] }[];
+    development_fold_comparison?: { model: string; training: number[]; validation: number[]; baseline: number[] }[];
+    optimization_trials?: { model: string; trials: { number: number; score?: number | null }[] }[];
+  } | undefined;
   const metrics = Object.entries((evaluation?.metrics ?? {}) as RecordData)
     .filter((entry): entry is [string, number] => typeof entry[1] === "number");
   const outcome = metrics.find(([key]) => key === "accuracy") ?? metrics[0];
@@ -170,14 +188,105 @@ export function InspectionSummary({ view, data }: { view: string; data: Inspecti
       <h3>{model ? readable(model) : "No selected model recorded"}</h3>
       {evaluation?.split === "holdout" && <p>Measured on held-out data.</p>}
       {validation && <p><strong>{readable(validation.decision)}</strong> · {String(validation.selection_reason ?? "Pipeline validation")}</p>}
-      {pipelines.some(item => item.suitability) && <Table columns={["Pipeline", "Validation", "Development metric", "Suitability / 100", "Time (s)", "Corrections"]} rows={pipelines.map(item =>
-        [readable(item.model), readable(item.status), item.score?.toFixed(4) ?? "Unavailable", item.suitability?.score.toFixed(2) ?? "Unavailable",
+      {pipelines.some(item => item.suitability) && <Table columns={["Pipeline", "Rank", "Validation", "Development metric", "Suitability / 100", "Time (s)", "Corrections"]} rows={pipelines.map(item =>
+        [readable(item.model), item.rank ?? "—", readable(item.status), item.score?.toFixed(4) ?? "Unavailable", item.suitability?.score.toFixed(2) ?? "Unavailable",
           item.duration_seconds?.toFixed(2) ?? "Unavailable", item.corrections?.length ?? 0])} />}
       {pipelines.some(item => item.suitability) && <details><summary>Pipeline suitability chart</summary>
         <Suspense fallback={<p>Loading chart…</p>}><Chart title="Pipeline suitability out of 100"
           names={pipelines.filter(item => item.suitability).map(item => readable(item.model))}
           values={pipelines.flatMap(item => item.suitability ? [item.suitability.score] : [])} /></Suspense>
       </details>}
+      {pipelines.some(item => item.suitability?.contributions) && <details>
+        <summary>Suitability score breakdown</summary>
+        {pipelines.filter(item => item.suitability?.contributions).map(item => <section key={item.model}>
+          <h4>{readable(item.model)}</h4>
+          <Table columns={["Component", "Normalized value", "Policy weight", "Points"]}
+            rows={Object.entries(item.suitability?.contributions ?? {}).map(([key, points]) => [
+              readable(key), item.suitability?.components?.[key]?.toFixed(4) ?? "Unavailable",
+              item.suitability?.weights?.[key] === undefined ? "Unavailable" : (100 * item.suitability.weights[key]).toFixed(0) + "%",
+              points.toFixed(2),
+            ])} />
+        </section>)}
+      </details>}
+      {pipelines.some(item => typeof item.duration_seconds === "number" && typeof item.score === "number") &&
+        <details><summary>Development score and runtime</summary>
+          <Suspense fallback={<p>Loading chart…</p>}><Chart title="Development metric versus training seconds"
+            series={pipelines.flatMap(item => typeof item.duration_seconds === "number" && typeof item.score === "number"
+              ? [{ name: readable(item.model), mode: "markers" as const, x: [item.duration_seconds], y: [item.score] }] : [])}
+          /></Suspense>
+        </details>}
+      {pipelines.some(item => item.resource_measurements?.process_peak_working_set_bytes_so_far) && <details>
+        <summary>Development score and memory</summary>
+        <Suspense fallback={<p>Loading chart…</p>}><Chart title="Development metric versus worker peak MiB"
+          series={pipelines.flatMap(item => {
+            const bytes = item.resource_measurements?.process_peak_working_set_bytes_so_far;
+            return typeof bytes === "number" && typeof item.score === "number"
+              ? [{ name: readable(item.model), mode: "markers" as const, x: [bytes / (1024 * 1024)], y: [item.score] }] : [];
+          })} /></Suspense>
+      </details>}
+      {pipelines.some(item => item.validation?.resampling_adjusted_rand?.length) && <details><summary>Clustering stability</summary>
+        <Suspense fallback={<p>Loading chart…</p>}><Chart title="Agreement with the development fit"
+          series={pipelines.flatMap(item => {
+            const scores = item.validation?.resampling_adjusted_rand ?? [];
+            return scores.length ? [{ name: readable(item.model), mode: "markers" as const,
+              x: scores.map((_, index) => index + 1), y: scores }] : [];
+          })} /></Suspense>
+      </details>}
+      {(savedCharts?.development_fold_comparison ?? []).map(folds => <details key={folds.model}>
+        <summary>{readable(folds.model)} training, validation and baseline folds</summary>
+        <Suspense fallback={<p>Loading chart…</p>}><Chart title={readable(folds.model) + " fold scores"}
+          series={Object.entries({ Training: folds.training, Validation: folds.validation, Baseline: folds.baseline })
+            .filter(([, scores]) => scores.length > 0)
+            .map(([name, scores]) => ({ name, mode: "lines", x: scores.map((_, index) => index + 1), y: scores }))} /></Suspense>
+      </details>)}
+      {(savedCharts?.optimization_trials ?? []).map(model => {
+        const trials = model.trials.filter((trial): trial is { number: number; score: number } => typeof trial.score === "number");
+        return trials.length > 0 && <details key={model.model}><summary>{readable(model.model)} tuning trials</summary>
+          <Suspense fallback={<p>Loading chart…</p>}><Chart title={readable(model.model) + " optimization history"}
+            series={[{ mode: "markers", x: trials.map(trial => trial.number), y: trials.map(trial => trial.score) }]} /></Suspense>
+        </details>;
+      })}
+      {Boolean(savedCharts?.precision_recall?.length) && <details><summary>Precision–recall curve</summary>
+        <Suspense fallback={<p>Loading chart…</p>}><Chart title="Minority-class precision and recall"
+          series={savedCharts?.precision_recall?.map(trace => ({ ...trace, mode: "lines" }))} /></Suspense>
+      </details>}
+      {pipelineChecks.length > 0 && <details><summary>Candidate validation results</summary>
+        <Table columns={["Pipeline", ...pipelineChecks.map(check => check.name ?? readable(check.id))]}
+          rows={pipelines.map(pipeline => [readable(pipeline.model), ...pipelineChecks.map(check => {
+            const status = pipeline.checks?.find(item => item.id === check.id)?.status;
+            return <span className={status === "FAIL" ? "text-rose-300" : status === "PASS" ? "text-emerald-300" : "muted"}
+              key={check.id}>{readable(status)}</span>;
+          })])} />
+      </details>}
+      {Boolean(data.experiments?.length) && <details><summary>Three-system study</summary>
+        <Table columns={["System", "Completed workflows", "Completed fault cases"]} rows={(data.experiments ?? []).map(
+          item => [item.system, item.completed + " / " + item.total, item.controlled_completed + " / " + item.controlled_total],
+        )} />
+        <Suspense fallback={<p>Loading chart…</p>}><Chart title="Completed controlled fault experiments"
+          names={(data.experiments ?? []).map(item => "System " + item.system)}
+          values={(data.experiments ?? []).map(item => item.controlled_completed)} /></Suspense>
+      </details>}
+      {corrections.length > 0 && <section aria-label="Pipeline corrections">
+        <h3>Pipeline corrections</h3>
+        {corrections.map(correction => <details key={correction.iteration}>
+          <summary>{readable(correction.issue.code)} · {readable(correction.detected_by)} → {readable(correction.responsible_agent)} · {readable(correction.status)}</summary>
+          <p>{correction.issue.error}</p>
+          {correction.issue.candidate_failures && <p>{[...new Set(correction.issue.candidate_failures.split(/(?<=\.)\s+(?=EngineError:)/))]
+            .map(message => message.replace(/^EngineError:\s*/, "")).join(" ")}</p>}
+          {Boolean(correction.issue.candidates?.length) && <Table columns={["Pipeline", "Before correction", "Latest development score"]}
+            rows={(correction.issue.candidates ?? []).map(item => [readable(item.model),
+              item.score?.toFixed(4) ?? readable(item.status),
+              pipelines.find(candidate => candidate.model === item.model)?.score?.toFixed(4) ?? "Unavailable",
+            ])} />}
+          <p aria-label="Correction route">{[correction.detected_by, ...correction.planned_stages].map(readable).join(" → ")}</p>
+          <ol>{correction.executions.map(execution => <li key={execution.execution_id}>
+            {readable(execution.agent)} · {readable(execution.status)}
+          </li>)}</ol>
+          <details><summary>Configuration, invalidated artifacts and execution evidence</summary>
+            <pre>{JSON.stringify(correction, null, 2)}</pre>
+          </details>
+        </details>)}
+      </section>}
       {validation && <details><summary>Pipeline validation evidence</summary><pre>{JSON.stringify(validation, null, 2)}</pre></details>}
       <Fields entries={metrics.slice(0, 3).map(([key, value]) => [readable(key), displayMetric(key, value)])} />
       {series.length > 0 && <Suspense fallback={<p>Loading chart…</p>}><Chart title={visuals?.roc ? "ROC curves" : visuals?.projection ? "Cluster projection" : "Actual versus predicted"} series={series} /></Suspense>}

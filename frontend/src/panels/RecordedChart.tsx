@@ -8,8 +8,10 @@ type Plotly = {
 
 type Series = { name?: string; x: number[]; y: number[]; mode: "lines" | "markers" };
 
-export default function RecordedChart({ title, names = [], values = [], series }: {
+export default function RecordedChart({ title, names = [], values = [], series, waterfall, stacked }: {
   title: string; names?: string[]; values?: number[]; series?: Series[];
+  waterfall?: { base: number; factors: { name: string; points: number }[] };
+  stacked?: { name: string; points: Record<string, number> }[];
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [error, setError] = useState(false);
@@ -22,9 +24,23 @@ export default function RecordedChart({ title, names = [], values = [], series }
         if (disposed) return;
         chart = plotly;
         const textColor = getComputedStyle(element).color;
-        await plotly.newPlot(element, series ? series.map(trace => ({ ...trace, type: "scatter" })) : [{ type: "bar", x: values, y: names, orientation: "h",
-          marker: { color: values.map(value => value < 0 ? "#fb7185" : "#38bdf8") } }],
-          { title: { text: title, font: { size: 14 } }, autosize: true, height: 260,
+        const colors: Record<string, string> = { performance: "#38bdf8", generalization: "#a78bfa", resources: "#34d399", execution: "#fbbf24", interpretability: "#f472b6" };
+        const steps = waterfall?.factors.reduce<{ name: string; base: number; points: number; total: number }[]>((rows, factor) => {
+          const before = rows.at(-1)?.total ?? waterfall.base;
+          const total = before + factor.points;
+          return [...rows, { name: factor.name, base: Math.min(before, total), points: factor.points, total }];
+        }, []);
+        const last = steps?.at(-1)?.total;
+        const traces = waterfall && steps ? [{ type: "bar", x: ["Base", ...steps.map(step => step.name), "Reconstructed"],
+          y: [waterfall.base, ...steps.map(step => Math.abs(step.points)), last ?? waterfall.base],
+          base: [0, ...steps.map(step => step.base), 0], marker: { color: ["#93c5fd", ...steps.map(step => step.points < 0 ? "#fb7185" : "#34d399"), "#93c5fd"] } }]
+          : stacked ? [...new Set(stacked.flatMap(row => Object.keys(row.points)))].map(key => ({
+            type: "bar", orientation: "h", name: key, y: stacked.map(row => row.name),
+            x: stacked.map(row => row.points[key] ?? null), marker: { color: colors[key] },
+          })) : series ? series.map(trace => ({ ...trace, type: "scatter" })) : [{ type: "bar", x: values, y: names, orientation: "h",
+          marker: { color: values.map(value => value < 0 ? "#fb7185" : "#38bdf8") } }];
+        await plotly.newPlot(element, traces,
+          { barmode: stacked ? "stack" : undefined, title: { text: title, font: { size: 14 } }, autosize: true, height: 260,
             margin: { l: 125, r: 16, t: 45, b: 40 }, paper_bgcolor: "transparent", plot_bgcolor: "transparent",
             font: { color: textColor }, yaxis: { automargin: true } },
           { responsive: true, displayModeBar: false, staticPlot: true });
@@ -32,7 +48,7 @@ export default function RecordedChart({ title, names = [], values = [], series }
       }).catch(() => { if (!disposed) setError(true); });
     }
     return () => { disposed = true; if (element && chart) chart.purge(element); };
-  }, [names, values, title, series]);
+  }, [names, values, title, series, waterfall, stacked]);
   return <figure className="min-w-0">
     <div ref={host} className="min-w-0" role="img" aria-label={title} />
     {error && <p className="muted">Chart rendering is unavailable. The values are listed below.</p>}

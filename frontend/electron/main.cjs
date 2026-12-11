@@ -70,9 +70,10 @@ async function inspect(path) {
   return response.json();
 }
 
-ipcMain.handle("adaml:inspection-runs", (event) => {
+ipcMain.handle("adaml:inspection-runs", (event, offset = 0) => {
   assertLocalRenderer(event);
-  return inspect("runs");
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid history page.");
+  return inspect("runs?limit=100&offset=" + offset);
 });
 
 ipcMain.handle("adaml:inspection-run", (event, id) => {

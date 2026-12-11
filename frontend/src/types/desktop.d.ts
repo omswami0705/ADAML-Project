@@ -5,7 +5,7 @@ interface Window {
     exports(operation: string, run: string, id?: string, input?: unknown): Promise<unknown>;
     health(): Promise<boolean>;
     socketUrl(): Promise<string>;
-    inspectRuns(): Promise<{ run_id: string; status: string }[]>;
+    inspectRuns(offset?: number): Promise<{ run_id: string; status: string }[]>;
     inspectRun(id: string): Promise<unknown>;
     workflow(operation: string, id?: string, payload?: unknown, interaction?: string): Promise<unknown>;
     uploadCsv(file: File): Promise<{ dataset: DatasetRecord; profile: DatasetProfile }>;

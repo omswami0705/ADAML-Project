@@ -61,6 +61,30 @@ app.whenReady().then(async () => {
   }
   try {
     await wait("document.querySelectorAll('.connection-dot[data-connected=true]').length === 2", "Managed backend and WebSocket", 55000);
+    if (process.env.ADAML_CONSOLE_CHECKS) {
+      const items = JSON.parse(process.env.ADAML_CONSOLE_CHECKS);
+      const nav = '[aria-label="Inspection views"]';
+      for (const item of items) {
+        await click('[aria-label="Desktop navigation"] button', "Developer Console");
+        await wait("document.querySelectorAll('[aria-label=\"Inspection views\"] button').length === 6", "Six inspection sections");
+        await wait("Array.from(document.querySelectorAll('main select option')).some(option => option.value === " + JSON.stringify(item.run) + ")", "Recorded workflow");
+        await field("main select", item.run);
+        await click(nav + " button", item.section);
+        const panel = "main > section";
+        await wait("Array.from(document.querySelectorAll(" + JSON.stringify(panel) + ")).some(node => node.innerText.includes(" + JSON.stringify(item.expected) + "))", item.section);
+        assert.ok(await execute("Array.from(document.querySelectorAll('main > section > details')).every(node => !node.open)"));
+        await capture(item.image, "developer-console");
+        await click("main > section > details > summary", "View Technical Explanation");
+        if (item.technical) await wait("document.querySelector('main > section > details[open]')?.innerText.includes(" + JSON.stringify(item.technical) + ")", "Technical evidence");
+        if (item.chart) await wait("document.querySelector(" + JSON.stringify('[aria-label="' + item.chart + '"] .main-svg') + ")", "Recorded chart");
+        if (item.technical) await capture(item.image + "-technical", "developer-console");
+        await click("main > section > details > summary", "View Execution Evidence");
+        await wait("document.body.innerText.includes('Current implementation')", "Source references");
+      }
+      console.log(JSON.stringify({ verified: items.map(item => item.image) }));
+      app.quit();
+      return;
+    }
     if (recovery) {
       await execute(`(() => {
         const sockets = [];
@@ -145,8 +169,9 @@ app.whenReady().then(async () => {
         await click("nav button", "Developer Console");
         await wait("document.querySelector('[aria-label=\"Inspection views\"]')", "Developer Console");
         await capture("developer-console", "final");
-        await click("main nav button", "Agent communication");
-        await execute("Array.from(document.querySelectorAll('summary')).find(node => node.textContent === 'Agent communication graph').click()");
+        await click("main nav button", "Agent Workflow");
+        await click("main > section > details > summary", "View Execution Evidence");
+        await execute("Array.from(document.querySelectorAll('summary')).find(node => node.textContent === 'Communications').click()");
         await wait("document.querySelector('[aria-label=\"Observed agent handoffs\"]')", "Communication graph");
         await capture("agent-communications", "final");
         fs.mkdirSync(path.resolve("workspace/reports/final"), { recursive: true });
@@ -157,11 +182,12 @@ app.whenReady().then(async () => {
       if (process.env.ADAML_TEST_PROVENANCE === "1") {
         await click("nav button", "Developer Console");
         await wait("document.querySelector('[aria-label=\"Inspection views\"]')", "Developer Console");
-        assert.equal(await execute("document.querySelectorAll('[aria-label=\"Inspection views\"] button').length"), 10);
-        await click("main nav button", "DSPM inspector");
-        await wait("document.body.innerText.includes('Dataset suitability: 73.75/100')", "Selected churn suitability");
+        assert.equal(await execute("document.querySelectorAll('[aria-label=\"Inspection views\"] button').length"), 6);
+        await click("main nav button", "Dataset Evaluation");
+        await click("main > section > details > summary", "View Technical Explanation");
+        await wait("document.body.innerText.includes('73.754')", "Selected churn suitability");
         await execute("Array.from(document.querySelectorAll('summary')).find(node => node.textContent === 'DSPM training provenance').click()");
-        await wait("document.querySelector('[aria-label=\"Training label distribution\"]')", "Recorded training distribution");
+        await wait("document.body.innerText.includes('recorded training rows')", "Recorded training distribution");
         await capture("dspm-training-provenance", "final");
       }
       await click("nav button", "Workspace");
@@ -320,7 +346,7 @@ app.whenReady().then(async () => {
     assert.ok(run.training["evaluation_report.json"]);
     assert.ok(run.communications.length);
     await click("nav button", "Developer Console");
-    await wait("document.body.innerText.includes('Workflow replay')", "Developer Console");
+    await wait("document.body.innerText.includes('Agent Workflow')", "Developer Console");
     await click("nav button", "History");
     await wait("document.querySelector('.history-row > button')", "History");
     const savedIndex = await execute("window.adaml.workflow('history').then(items => items.findIndex(item => item.run_id === " + JSON.stringify(runId) + "))");
