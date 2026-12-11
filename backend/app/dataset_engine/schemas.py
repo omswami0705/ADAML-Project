@@ -22,6 +22,7 @@ class Requirements(BaseModel):
 
 
 class SearchRequest(Requirements):
+    query_hints: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=5)
     refresh: bool = False
     limit: int = Field(10, ge=1, le=10)
 

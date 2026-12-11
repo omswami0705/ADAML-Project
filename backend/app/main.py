@@ -23,6 +23,7 @@ from .api.exports import router as export_router
 from .core.config import Settings
 from .dataset_engine.engine import DatasetEngine
 from .dataset_engine.storage import DatasetError
+from .dataset_engine.providers import SearchBudget
 from .dspm.model_jobs import ModelJobs
 from .ml_engine.config import Limits
 from .ml_engine.jobs import RunManager
@@ -46,6 +47,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.datasets = DatasetEngine(
                 config.workspace_path, client, Limits(max_file_mb=config.dataset_max_file_mb),
                 ttl=config.dataset_cache_seconds,
+                search_budget=SearchBudget(queries=config.dataset_search_queries, pages=config.dataset_search_pages,
+                    candidates=config.dataset_search_candidates, metadata=config.dataset_search_metadata,
+                    request_seconds=config.dataset_search_request_seconds, retries=config.dataset_search_retries,
+                    total_seconds=config.dataset_search_total_seconds),
             )
             checkpoint = config.workspace_path.resolve() / "workflows" / "checkpoints.sqlite3"
             if checkpoint.resolve() != checkpoint:

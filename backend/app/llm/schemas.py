@@ -1,6 +1,6 @@
 """Define bounded and typed ADAML generation, clarification and tool contracts."""
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -39,6 +39,7 @@ class Requirements(Strict):
     domain: str | None = None
     target_description: str | None = None
     expected_features: list[str] = Field(default_factory=list, max_length=20)
+    dataset_search_queries: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=5)
     dataset_provided: bool | None = None
     data_format: Literal["csv"] = "csv"
     training_location: Literal["local"] = "local"

@@ -279,3 +279,81 @@ def test_relevance_uses_prediction_goal_before_input_features(prompt, task, rele
     request = Requirements(problem_statement=prompt, problem_type=task)
     assert relevance_matches(Metadata(provider="kaggle", dataset_id="owner/first", name=relevant), request)
     assert not relevance_matches(Metadata(provider="kaggle", dataset_id="owner/second", name=unrelated), request)
+
+
+def test_openml_exact_miss_uses_canonical_paginated_catalog(tmp_path):
+    import asyncio
+    from backend.app.dataset_engine.providers import SearchBudget
+    from backend.app.dataset_engine.storage import Cache
+
+    urls = []
+
+    def response(request):
+        urls.append(request.url)
+        if "data_name" in request.url.path:
+            return httpx.Response(412, json={"error": {"code": 372}})
+        if "/offset/0/" in request.url.path:
+            entry = {"did": 42, "name": "employee-turnover", "format": "CSV"}
+        else:
+            entry = {"did": 43, "name": "employee-attrition", "format": "ARFF"}
+        return httpx.Response(200, json={"data": {"dataset": [entry]}})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            provider = OpenML(client, SearchBudget(pages=2, retries=0))
+            provider.cache = Cache(tmp_path / "catalog.sqlite", 3600)
+            result = await provider.search(["employee attrition"], 4)
+            assert {entry.dataset_id for entry in result} == {"42", "43"}
+            assert provider.cache.get("openml_catalog_cursor", "active") == {"offset": 2}
+
+    asyncio.run(run())
+    assert all(url.host == "www.openml.org" for url in urls)
+    assert any("/offset/1/" in url.path for url in urls)
+
+
+def test_kaggle_public_pagination_and_rate_limit(tmp_path, monkeypatch):
+    import asyncio
+    from backend.app.dataset_engine.providers import ProviderError, SearchBudget
+
+    monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(tmp_path))
+    for name in ("KAGGLE_API_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    pages = []
+
+    def response(request):
+        assert "authorization" not in request.headers
+        page = int(request.url.params["page"])
+        pages.append(page)
+        if page == 1 and len(pages) == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(200, json=[
+            {"ref": f"owner/iris-{page}-{i}", "titleNullable": f"Iris {i}"} for i in range(20 if page == 1 else 1)
+        ])
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            provider = Kaggle(client, SearchBudget(pages=2, retries=1))
+            results = await provider.search(["iris"], 21)
+            assert len(results) == 21
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(401))) as client:
+            with pytest.raises(ProviderError) as error:
+                await Kaggle(client).search(["iris"], 5)
+            assert error.value.code == "credentials_missing"
+            monkeypatch.setenv("KAGGLE_API_TOKEN", "test-invalid")
+            with pytest.raises(ProviderError) as error:
+                await Kaggle(client).search(["iris"], 5)
+            assert error.value.code == "invalid_credentials"
+
+    asyncio.run(run())
+    assert pages == [1, 1, 2]
+
+
+def test_search_expands_employee_departure_and_excludes_approval_from_fraud():
+    from backend.app.dataset_engine.discovery import queries, relevance_matches
+
+    request = Requirements(problem_statement="Predict whether an employee will leave a company", problem_type="binary_classification")
+    assert "employee attrition" in queries(request)
+    fraud = Requirements(problem_statement="Credit card fraud detection", problem_type="binary_classification")
+    approval = Metadata(dataset_id="owner/approval", provider="kaggle", name="Credit Card Approval",
+                        description="Credit card approval decisions. Might be useful for fraud research.")
+    assert not relevance_matches(approval, fraud)

@@ -16,7 +16,7 @@ from ..dataset_engine.schemas import Download, Requirements as DatasetRequiremen
 from ..dataset_engine.storage import DatasetError
 from ..dataset_engine.providers import ProviderError
 from ..dspm.collection import record as catalog_record
-from ..dspm.embeddings import Embeddings, embedding_text
+from ..dspm.embeddings import Embeddings, cosine, embedding_text
 from ..dspm.features import baseline, calculate
 from ..dspm.model_data import DataError
 from ..dspm.model_explain import explain
@@ -181,13 +181,23 @@ class Agents:
             target = result["metadata"]["target_column"]
         elif not identifier:
             if req["search"] or (answer and answer.search):
+                failures = []
+                empty_reason = "No relevant dataset was found."
                 if not options:
                     query = SearchRequest(problem_statement=req["problem_statement"], problem_type=task,
                                           target=target or req.get("target_description"), domain=req.get("domain") or "",
-                                          expected_features=req.get("expected_features", []))
-                    found = await self.call("provider search", engine.search, search_id, query)
+                                          expected_features=req.get("expected_features", []),
+                                          query_hints=req.get("dataset_search_queries", []), refresh=bool(answer and answer.search and options is not None))
+                    semantic_rank = (self.dataset_relevance if state.input.use_llm and not self.app.state.llm.training_busy() else None)
+                    found = await self.call("provider search", engine.search, search_id, query, semantic_rank)
                     options = found["candidates"]
-                    evidence = {"search_id": str(search_id), "providers": found["providers"], "method": found["method"]}
+                    failures = [item["message"] for item in found["providers"] if item.get("status") == "failed"]
+                    if found.get("outcome") == "all_incompatible":
+                        empty_reason = "The returned datasets did not meet the compatibility requirements."
+                    if found.get("outcome") == "providers_failed":
+                        empty_reason = "Neither provider could complete the search."
+                    evidence = {"search_id": str(search_id), "providers": found["providers"], "method": found["method"],
+                                "queries": found.get("queries", []), "retrieval": found.get("retrieval", {})}
                     if options:
                         if self.app.state.llm.training_busy():
                             raise EngineError("Wait for local training before calculating dataset embeddings.")
@@ -200,7 +210,7 @@ class Agents:
                                for row in options]
                 menu = [{"candidate_id": row["id"], "name": row["metadata"]["name"], "compatibility": row["compatibility"]} for row in options or []]
                 question = ("Choose a dataset and confirm its terms." if menu else
-                            "No relevant dataset was found. Upload a CSV or choose demo data.")
+                            " ".join([*failures, empty_reason, "Retry the search, upload a CSV, or choose demo data."]))
                 return pause(AgentName.DATASET, "acquisition", question,
                              menu, dataset_candidates=options or [])
             return pause(AgentName.DATASET, "dataset", "Upload a CSV and supply its dataset ID, request search, or explicitly approve synthetic data.")
@@ -221,10 +231,25 @@ class Agents:
                          requirements={**req, "dataset_id": str(identifier)})
         return AgentResult(updates={"dataset": {"id": str(identifier), "path": result["relative_path"], "target": target}})
 
+    def dataset_relevance(self, requirements, candidates):
+        """Use cached Nomic vectors to prioritize plausible metadata before DSPM scoring."""
+        problem = Problem(problem_id="PROB_000", problem_family_id="workflow", title="Dataset search",
+                          requirements=requirements, target_description=requirements.target, minimum_rows=12)
+        query = embedding_text(problem=problem)
+        dataset_texts = [embedding_text(metadata=item) for item in candidates]
+        client = Client(host=self.app.state.llm.host, timeout=2, trust_env=False)
+        entries = Embeddings(self.workspace / "llm", client=client, keep_alive=0).encode([query, *dataset_texts])
+        if query not in entries:
+            return {}
+        left = entries[query]
+        return {(item.provider, item.dataset_id): cosine(left["vector"], entries[text]["vector"])
+                for item, text in zip(candidates, dataset_texts, strict=True)
+                if text in entries and entries[text]["digest"] == left["digest"]}
+
     def rank_candidates(self, state, query, options):
         root = self.workspace / "dspm"
         problem = Problem(problem_id="PROB_000", problem_family_id="workflow", title="Workflow dataset selection",
-                          requirements=DatasetRequirements.model_validate(query.model_dump(exclude={"refresh", "limit"})),
+                          requirements=DatasetRequirements.model_validate(query.model_dump(exclude={"refresh", "limit", "query_hints"})),
                           target_description=query.target, minimum_rows=12)
         pipeline = model = None
         try:

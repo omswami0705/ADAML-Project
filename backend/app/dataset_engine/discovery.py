@@ -18,6 +18,18 @@ RELEVANCE_STOP = SEARCH_STOP | set(
     "features feature based time day duration conditions category type model analysis prediction demand "
     "using inputs columns rows records information example sample examples system create classify predict group".split()
 )
+# Expand outcome terms across domains. The accompanying topic comes from each request.
+CONCEPTS = (
+    {"leave", "leaving", "depart", "departure", "quit", "resign", "attrition", "turnover", "churn", "retention", "cancel"},
+    {"repay", "repayment", "default", "creditworthiness", "delinquency"},
+    {"fraud", "fraudulent", "unauthorized", "suspicious"},
+    {"failure", "breakdown", "maintenance", "fault"},
+    {"price", "pricing", "cost", "value", "fare"},
+    {"segment", "segmentation", "cluster", "group"},
+    {"grade", "grades", "performance", "achievement"},
+    {"crop", "harvest", "yield", "production"},
+)
+
 FARE_WORDS = {"fare", "price", "pricing"}
 RIDE_WORDS = {"rapido", "ride", "cab", "taxi", "rideshare", "ridehailing", "uber", "lyft"}
 FEATURES = (
@@ -35,7 +47,11 @@ def words(value):
 def topic_words(value):
     tokens = words(re.sub(r"[_-]+", " ", value or ""))
     return {token[:-1] if len(token) >= 4 and token.endswith("s") and not token.endswith(("ss", "is", "us", "ies"))
-            else token for token in tokens - RELEVANCE_STOP}
+            else token for token in tokens - (RELEVANCE_STOP - {"customer"})}
+
+
+def expanded(tokens):
+    return tokens | set().union(*(group for group in CONCEPTS if group & tokens))
 
 
 def objective(statement):
@@ -50,7 +66,21 @@ def relevance_matches(meta: Metadata, requirements: Requirements):
     if goal & FARE_WORDS and goal & RIDE_WORDS:
         return bool(evidence & FARE_WORDS and evidence & RIDE_WORDS)
     target = topic_words(requirements.target) - {"target", "label", "class", "outcome"}
-    return bool(target & evidence) if target else not goal or bool(goal & evidence)
+    if target:
+        anchor = goal - expanded(target)
+        return bool(expanded(target) & evidence) and (not anchor or bool(anchor & evidence))
+    direct = goal & evidence
+    outcomes = set().union(*(group for group in CONCEPTS if group & goal))
+    anchors = goal - outcomes
+    if "fraud" in goal:
+        return bool(anchors & evidence) and bool(expanded({"fraud"}) & topic_words(
+            f"{meta.name} {meta.target_column or ''}"))
+    if outcomes and anchors:
+        if requirements.problem_type == "clustering" and goal & {"segment", "segmentation", "cluster"}:
+            return bool(anchors & evidence) and (bool(outcomes & evidence) or bool(
+                {"spending", "purchase", "transaction", "behavior", "income", "retail"} & evidence))
+        return bool(anchors & evidence) and bool(outcomes & evidence)
+    return not goal or bool(direct)
 
 def queries(requirements: Requirements):
     statement = " ".join(re.findall(r"[^\W_]+", requirements.problem_statement.casefold()))
@@ -65,12 +95,18 @@ def queries(requirements: Requirements):
         fare_search += ("ride fare prediction", "taxi fare")
     else:
         fare_search = ()
+    outcome_groups = [group for group in CONCEPTS if goal & group]
+    domains = [token for token in objective(statement).split() if topic_words(token)
+               and token not in set().union(*outcome_groups)]
+    alternates = [" ".join([*domains[:2], term]) for group in outcome_groups
+                  for term in sorted(group - goal, key=lambda word: (word not in {"attrition", "turnover", "default", "churn", "fraud", "failure"}, word)) if domains]
     candidates = [
         *fare_search,
         *(("Telco-Customer-Churn", "churn") if churn else ()),
         *(aliases if not (requirements.domain and requirements.target) else []),
         " ".join(filter(None, (requirements.domain, requirements.target, requirements.geography))),
-        focused if not (requirements.domain and requirements.target) else short,
+        " ".join((focused or short).split()[:5]),
+        *alternates[:3],
         requirements.domain or requirements.target or requirements.characteristics or " ".join(requirements.expected_features[:2]),
         *[token for token in objective(statement).split() if topic_words(token) and len(token) > 2],
     ]
@@ -89,7 +125,7 @@ def equivalence(left: Metadata, right: Metadata):
     if url and url == canonical(right.source_url):
         return True
     return (
-        left.provider != right.provider and words(left.name) == words(right.name) and bool(words(left.name))
+        (left.provider != right.provider or left.provider == "openml") and words(left.name) == words(right.name) and bool(words(left.name))
         and left.row_count is not None and left.column_count is not None
         and (left.row_count, left.column_count) == (right.row_count, right.column_count)
         and bool(left.feature_names) and left.feature_names == right.feature_names

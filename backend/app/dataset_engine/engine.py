@@ -23,13 +23,13 @@ from ..ml_engine.jobs import run_directory
 from ..schemas.project import ProblemType
 from ..tracing.writer import TraceEvent, TraceWriter
 from .discovery import assess, equivalence, features, queries, relevance_matches
-from .providers import Kaggle, OpenML, ProviderError
+from .providers import Kaggle, OpenML, ProviderError, SearchBudget, search_requests
 from .schemas import Candidate, Metadata, Requirements
 from .storage import Cache, DatasetError, copy_bounded, file_hash, managed, materialize, save_reports
 
 
 class DatasetEngine:
-    def __init__(self, workspace, client, limits=None, ttl=3600, providers=None):
+    def __init__(self, workspace, client, limits=None, ttl=3600, providers=None, search_budget=None):
         self.workspace = workspace.resolve()
         self.root = self.workspace / "datasets"
         if self.root.resolve() != self.root:
@@ -38,7 +38,12 @@ class DatasetEngine:
         self.limits = limits or Limits()
         self.byte_limit = self.limits.max_file_mb * 1024**2
         self.cache = Cache(self.root / ".dataset-cache.sqlite3", ttl)
-        self.providers = providers if providers is not None else {"openml": OpenML(client), "kaggle": Kaggle(client)}
+        self.search_budget = search_budget or SearchBudget()
+        self.providers = providers if providers is not None else {
+            "openml": OpenML(client, self.search_budget), "kaggle": Kaggle(client, self.search_budget),
+        }
+        if isinstance(self.providers.get("openml"), OpenML):
+            self.providers["openml"].cache = self.cache
         self.tasks = {}
         self.network_slots = asyncio.Semaphore(3)
         self.download_lock = asyncio.Lock()
@@ -108,36 +113,54 @@ class DatasetEngine:
                 return {"provider": name, "status": "unavailable", "message": str(error) if isinstance(error, ProviderError) else "Provider could not be reached."}
         return await asyncio.gather(*(check(name, provider) for name, provider in self.providers.items()))
 
-    async def search(self, run_id, request):
+    async def search(self, run_id, request, semantic_rank=None):
         started = monotonic()
-        requirements = Requirements.model_validate(request.model_dump(exclude={"limit", "refresh"}))
-        generated = queries(requirements)
+        requirements = Requirements.model_validate(request.model_dump(exclude={"limit", "refresh", "query_hints"}))
+        direct = queries(requirements)
+        hints = [hint.strip().casefold() for hint in request.query_hints if 1 <= len(hint.split()) <= 6]
+        generated = list(dict.fromkeys([*direct[:2], *hints, *direct[2:]]))[:self.search_budget.queries]
         source = requirements.model_dump(mode="json")
         self.trace(run_id, "search.started", "Searching dataset providers.", started=started)
         self.snapshot(run_id, "input", source)
         self.snapshot(run_id, "search_queries", generated)
-        key = hashlib.sha256(json.dumps({"requirements": source, "queries": generated, "relevance": 2}, sort_keys=True).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps({"requirements": source, "queries": generated, "relevance": 3}, sort_keys=True).encode()).hexdigest()
         cached = self.cache.get("search", key, fresh=True) if not request.refresh else None
 
         async def search_one(name, provider):
             tick = monotonic()
             self.trace(run_id, "provider.started", f"Searching {name}.", details={"provider": name})
+            attempts = []
+            scope = search_requests.set(attempts)
             try:
-                records = await provider.search(generated, 15)
+                records = await asyncio.wait_for(provider.search(generated, self.search_budget.candidates),
+                                                 timeout=self.search_budget.total_seconds * .7)
+            except TimeoutError:
+                return {"provider": name, "status": "failed", "code": "budget_exhausted", "requests": attempts,
+                        "message": "Provider search exhausted its time budget."}, []
             except (ProviderError, httpx.HTTPError, ValueError, TypeError, KeyError) as error:
                 message = str(error) if isinstance(error, ProviderError) else "Provider returned an invalid response."
                 self.trace(run_id, "provider.failed", message, details={"provider": name}, started=tick, error=type(error).__name__)
-                return {"provider": name, "status": "failed", "message": message}, []
+                return {"provider": name, "status": "failed", "message": message, "requests": attempts,
+                        "code": getattr(error, "code", "invalid_response")}, []
+            finally:
+                search_requests.reset(scope)
             self.trace(run_id, "provider.completed", f"{name} search returned {len(records)} candidates.",
                        details={"provider": name, "count": len(records)}, started=tick)
-            return {"provider": name, "status": "complete", "count": len(records)}, records[:15]
+            latest = {}
+            for attempt in attempts:
+                latest[(attempt["endpoint"], attempt["query"], json.dumps(attempt["parameters"], sort_keys=True))] = attempt
+            partial = [attempt["error"] for attempt in latest.values() if attempt["error"]]
+            return {"provider": name, "status": "partial" if partial else "complete" if records else "no_matches", "count": len(records),
+                    "warnings": partial, "seconds": round(monotonic() - tick, 3), "requests": attempts,
+                    "returned": [{"id": item.dataset_id, "name": item.name} for item in records]}, records
 
         if cached is None:
             groups = await asyncio.gather(*(search_one(name, provider) for name, provider in self.providers.items()))
             statuses = [status for status, _ in groups]
-            records = [record for _, group in groups for record in group][:30]
-            shortlisted = [record for record in records if relevance_matches(record, requirements) and assess(record, requirements, self.limits).status != "incompatible"]
-            shortlisted.sort(key=lambda item: len(assess(item, requirements, self.limits).matches), reverse=True)
+            records = [record for _, group in groups for record in group]
+            shortlisted = [record for record in records if assess(record, requirements, self.limits).status != "incompatible"]
+            shortlisted.sort(key=lambda item: (relevance_matches(item, requirements),
+                                              any(token in item.name.casefold() for token in generated)), reverse=True)
 
             async def enrich(item):
                 try:
@@ -145,11 +168,24 @@ class DatasetEngine:
                 except (ProviderError, httpx.HTTPError, KeyError, TypeError, ValueError):
                     return item
 
-            details = []
-            for item in shortlisted[:10]:
-                details.append(await enrich(item))
-            details.extend(record for record in records if record not in shortlisted[:10])
-            if any(status["status"] == "complete" for status in statuses):
+            selected = shortlisted[:self.search_budget.metadata]
+            remaining = max(.01, self.search_budget.total_seconds - (monotonic() - started))
+            async def enrich_bounded(item):
+                async with self.network_slots:
+                    return await enrich(item)
+            jobs = {asyncio.create_task(enrich_bounded(item)): item for item in selected}
+            replacements = {}
+            if jobs:
+                try:
+                    done, _ = await asyncio.wait(jobs, timeout=remaining)
+                    replacements = {(jobs[job].provider, jobs[job].dataset_id): job.result() for job in done}
+                finally:
+                    for job in jobs:
+                        if not job.done():
+                            job.cancel()
+                    await asyncio.gather(*jobs, return_exceptions=True)
+            details = [replacements.get((item.provider, item.dataset_id), item) for item in records]
+            if all(status["status"] in {"complete", "no_matches"} for status in statuses) and details:
                 self.cache.put("search", key, {"providers": statuses, "records": [item.model_dump(mode="json") for item in details]})
         else:
             statuses = cached["providers"]
@@ -157,6 +193,7 @@ class DatasetEngine:
 
         candidates = []
         rejected = []
+        duplicates = 0
         for item in details:
             decision = assess(item, requirements, self.limits)
             if not relevance_matches(item, requirements):
@@ -168,22 +205,49 @@ class DatasetEngine:
                 continue
             existing = next((candidate for candidate in candidates if equivalence(candidate.metadata, item)), None)
             if existing:
+                duplicates += 1
                 if existing.metadata.provider != item.provider or existing.metadata.dataset_id != item.dataset_id:
                     existing.equivalents.append(item)
                 continue
             candidate = Candidate(id=uuid4(), metadata=item, compatibility=decision, features=features(item, requirements, self.limits))
             candidates.append(candidate)
 
+        semantic_scores = {}
+        remaining = self.search_budget.total_seconds - (monotonic() - started)
+        if semantic_rank and candidates and remaining > 0:
+            try:
+                semantic_scores = await asyncio.wait_for(
+                    asyncio.to_thread(semantic_rank, requirements, [row.metadata for row in candidates[:16]]),
+                    timeout=min(remaining, 5),
+                )
+            except (TimeoutError, ValueError, OSError):
+                pass
         candidates.sort(key=lambda candidate: (
+            semantic_scores.get((candidate.metadata.provider, candidate.metadata.dataset_id), -2),
             candidate.compatibility.status == "compatible", len(candidate.compatibility.matches),
             candidate.metadata.download_available is True, -len(candidate.compatibility.missing)
         ), reverse=True)
         candidates = candidates[:request.limit]
+        compatible_ids = {(item.provider, item.dataset_id) for item in details
+                          if relevance_matches(item, requirements) and assess(item, requirements, self.limits).status != "incompatible"}
+        statuses = [{**status, "requests": [
+            {**attempt, "compatible_count": sum((status["provider"], identifier) in compatible_ids
+                                               for identifier in set(attempt.get("result_ids", [])))}
+            if "result_ids" in attempt else attempt for attempt in status.get("requests", [])]} for status in statuses]
         for candidate in candidates:
             self.trace(run_id, "candidate.discovered", "Dataset candidate shortlisted.", dataset_id=candidate.id,
                        details={"provider": candidate.metadata.provider, "compatibility": candidate.compatibility.status})
-        result = {"method": "preliminary_rule_based", "cached": cached is not None, "queries": generated, "providers": statuses,
-                  "candidates": [item.model_dump(mode="json") for item in candidates]}
+        outcome = ("recommendations_available" if candidates else
+                   "providers_failed" if all(status["status"] == "failed" for status in statuses) else
+                   "all_incompatible" if rejected and all(row.get("status") == "incompatible" for row in rejected)
+                   and not any("Catalog metadata" in reason for row in rejected for reason in row["reasons"]) else
+                   "no_relevant_results")
+        result = {"outcome": outcome, "method": "preliminary_rule_based", "cached": cached is not None, "queries": generated, "providers": statuses,
+                  "candidates": [item.model_dump(mode="json") for item in candidates],
+                  "retrieval": {"retrieved": len(details), "duplicates": duplicates, "rejected": rejected,
+                                "shortlisted": len(candidates), "seconds": round(monotonic() - started, 3),
+                                "semantic_relevance": [{"provider": provider, "id": dataset_id, "cosine": score}
+                                                       for (provider, dataset_id), score in semantic_scores.items()]}}
         self.snapshot(run_id, "provider_results", statuses)
         self.snapshot(run_id, "tool_calls", [{"tool": status["provider"], "operation": "search", **status} for status in statuses])
         self.snapshot(run_id, "filtering_report", rejected)

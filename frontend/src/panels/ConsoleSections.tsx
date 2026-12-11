@@ -63,6 +63,9 @@ export function WorkflowSummary({ data, technical = false }: { data: Inspection;
 
 export function DatasetSummary({ data, metadata, technical = false }: { data: Inspection; metadata?: SelectedDataset; technical?: boolean }) {
   const candidates = data.dspm?.candidates ?? [];
+  const search = data.dspm as { queries?: string[]; providers?: { provider: string; status: string; message?: string; count?: number;
+    requests?: { query?: string; http_status?: number; seconds?: number; error?: string; count?: number; compatible_count?: number }[] }[];
+    retrieval?: { retrieved?: number; duplicates?: number; rejected?: { id: string; provider: string; reasons: string[] }[]; shortlisted?: number; seconds?: number } } | undefined;
   const [selection, select] = useState("");
   const stored = metadata?.dataset?.metadata;
   const chosen = data.state?.interactions?.filter(item => item.response?.candidate_id).at(-1)?.response?.candidate_id;
@@ -97,10 +100,14 @@ export function DatasetSummary({ data, metadata, technical = false }: { data: In
       ["Source", selected?.metadata.provider ?? stored?.provider ?? (synthetic ? "Synthetic data" : upload ? "User-provided CSV" : "Source not recorded")],
       ["Method", selected ? "User selected a recommendation" : synthetic ? "Approved synthetic data" : upload || stored?.provider === "local" || stored?.provider === "upload" ? "Provided dataset" : stored?.provider === "synthetic" ? "Synthetic dataset" : "No selection method recorded"],
       ["Recorded candidates", candidates.length || "No shortlist recorded"],
+      ["Provider results", value(search?.retrieval?.retrieved)], ["Duplicates removed", value(search?.retrieval?.duplicates)],
+      ["Rejected", value(search?.retrieval?.rejected?.length)], ["Passed to ranking", value(search?.retrieval?.shortlisted)],
       ["Compatible candidates", candidates.some(candidate => candidate.compatibility?.status) ? candidates.filter(candidate => candidate.compatibility?.status === "compatible").length : "Unavailable"],
       ["Highest-ranked", highest?.metadata.name ?? "Unavailable"],
       ["Selected suitability", selected ? value(scored.find(entry => entry.candidate.id === selected.id)?.score) : "Unavailable"],
     ]} />
+    {!!search?.providers?.length && <Table columns={["Provider", "Results", "Status"]} rows={search.providers.map(provider =>
+      [readable(provider.provider), value(provider.count), provider.message ?? readable(provider.status)])} />}
     <Table columns={["Dataset", "Source", "Rows", "Columns", "Suitability", "Status"]} rows={candidates.map(candidate => [
       <strong>{candidate.metadata.name}{candidate.id === selected?.id && " Â· Selected"}{candidate.id === highest?.id && " Â· Highest ranked"}</strong>,
       value(candidate.metadata.provider), value(candidate.metadata.row_count), value(candidate.metadata.column_count),
@@ -111,9 +118,19 @@ export function DatasetSummary({ data, metadata, technical = false }: { data: In
         .map(([name, points]) => readable(name).toLowerCase() + " (" + (points > 0 ? "+" : "") + value(points) + " points)").join(" and ") : "unavailable"}.</p>}
     </>;
   }
-  if (!item) return <p>No DSPM calculation was recorded for this workflow.</p>;
+  const searchDetails = search?.queries?.length ? <>
+    <p>Search queries · {search.queries.join(" · ")}</p>
+    <Table columns={["Provider", "Query", "Results", "Passed filters", "Status", "Seconds"]} rows={(search.providers ?? []).flatMap(provider =>
+      (provider.requests ?? []).map(record => [readable(provider.provider), value(record.query), value(record.count), value(record.compatible_count),
+        record.error ? readable(record.error) : value(record.http_status), value(record.seconds)]))} />
+    {!!search.retrieval?.rejected?.length && <details><summary>Why candidates were filtered out</summary>
+      <Table columns={["Dataset ID", "Provider", "Reason"]} rows={search.retrieval.rejected.map(row => [row.id, readable(row.provider), row.reasons.join(" ")])} />
+    </details>}
+  </> : null;
+  if (!item) return <>{searchDetails}<p>No DSPM calculation was recorded for this workflow.</p></>;
   const features = Array.isArray(item.feature_evidence) ? item.feature_evidence as Feature[] : [];
   return <>
+    {searchDetails}
     <label>Dataset <select value={item.id} onChange={event => select(event.target.value)}>{candidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.metadata.name}</option>)}</select></label>
     <Fields entries={[["Scoring method", prediction ? "Trained DSPM" : item.preliminary_baseline ? "Rule-based fallback" : "Unavailable"],
       ["Score", value(prediction?.displayed_suitability_score ?? item.preliminary_baseline?.score)], ["Model", value(prediction?.model_name)],

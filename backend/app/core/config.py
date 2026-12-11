@@ -14,6 +14,13 @@ class Settings(BaseSettings):
     port: int = Field(default=8765, ge=1, le=65535)
     workspace: Path = Path("workspace")
     dataset_max_file_mb: int = Field(default=64, ge=1, le=512)
+    dataset_search_queries: int = Field(default=6, ge=1, le=6)
+    dataset_search_pages: int = Field(default=2, ge=1, le=5)
+    dataset_search_candidates: int = Field(default=24, ge=1, le=50)
+    dataset_search_metadata: int = Field(default=16, ge=0, le=30)
+    dataset_search_request_seconds: float = Field(default=8, gt=0, le=30)
+    dataset_search_retries: int = Field(default=1, ge=0, le=3)
+    dataset_search_total_seconds: float = Field(default=42, ge=2, le=90)
     dataset_cache_seconds: int = Field(default=3600, ge=0, le=86400)
     ollama_host: str = "http://127.0.0.1:11434"
     ollama_timeout_seconds: int = Field(default=120, ge=5, le=600)
