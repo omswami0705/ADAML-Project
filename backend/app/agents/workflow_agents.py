@@ -25,11 +25,13 @@ from ..dspm.schemas import Problem, utc
 from ..dataset_engine.schemas import Metadata
 from ..llm.schemas import Generate, Requirements, Task
 from ..llm.service import LLMError, requirement_checks
-from ..ml_engine.acceptance import from_prompt
+from ..ml_engine.acceptance import from_prompt, requirement_policy
 from ..ml_engine.config import EngineError, Limits, Preprocessing, Request
 from ..ml_engine.engine import inspect, write_json
 from ..ml_engine.jobs import run_directory
+from ..ml_engine.models import registry
 from ..ml_engine.resources import snapshot
+from ..orchestrator.correction import active, diagnose_worker
 from ..orchestrator.state import Interaction, Run
 from ..schemas.project import ProblemType
 from .base import AgentName
@@ -42,7 +44,7 @@ REGISTRY = {
     AgentName.ENGINEERING: ("Profile the dataset and plan fold-local transformations", ("dataset",), ("profile", "preprocessing"), ("pandas", "ML inspect"), 30),
     AgentName.SELECTION: ("Recommend bounded CPU estimators", ("preprocessing",), ("models",), ("ML registry",), 30),
     AgentName.TRAINING: ("Run the existing CPU training worker", ("models",), ("training_id",), ("RunManager",), 330),
-    AgentName.EVALUATION: ("Read the genuine held-out evaluation", ("training_id",), ("evaluation",), ("ML reports",), 15),
+    AgentName.EVALUATION: ("Read the genuine held-out evaluation", (), ("evaluation",), ("ML reports",), 15),
     AgentName.DEVELOPMENT: ("Render and validate a local project preview", ("evaluation",), ("development",), ("Jinja2", "AST"), 15),
 }
 MIB = 1024**2
@@ -51,6 +53,7 @@ MIB = 1024**2
 class AgentResult(BaseModel):
     updates: dict[str, JsonValue] = Field(default_factory=dict)
     interaction: Interaction | None = None
+    issue: dict[str, JsonValue] | None = None
 
 
 def pause(agent, kind, question, options=None, **updates):
@@ -67,6 +70,8 @@ class Agents:
     def __init__(self, app):
         self.app = app
         self.workspace = app.state.ml.workspace
+        self.evaluation_policy = "correction"
+        self.seed = 42
         self.execution = ContextVar("workflow_agent_execution", default=None)
 
     async def call(self, tool, function, *arguments, sync=False):
@@ -101,6 +106,12 @@ class Agents:
     async def requirements(self, state):
         config, answer = state.input, state.answer
         prior = state.data.get("draft_requirements")
+        correction = active(state)
+        if correction and correction["responsible_agent"] == AgentName.REQUIREMENTS:
+            prior = correction["before"]["requirements"]
+            if answer is None:
+                return pause(AgentName.REQUIREMENTS, "requirements", "Confirm the corrected task and target.",
+                             [{"problem_type": item.value} for item in ProblemType])
         if prior is None:
             prior = Requirements(project_title="Local tabular ML", problem_statement=config.prompt[:800],
                                  problem_type=config.problem_type or "unknown", target_description=config.target).model_dump(mode="json")
@@ -127,6 +138,7 @@ class Agents:
         validated = Requirements.model_validate({key: value for key, value in req.items() if key in Requirements.model_fields})
         req["checks"] = requirement_checks(validated, {"selected_dataset": bool(dataset)})
         req["acceptance"] = from_prompt(state.input.prompt)
+        req["pipeline_acceptance"] = requirement_policy(ProblemType(task), req)
         return AgentResult(updates={"requirements": req})
 
     async def resource_analysis(self, state):
@@ -134,6 +146,9 @@ class Agents:
         if resources["available_ram_bytes"] < 512 * MIB or resources["available_storage_bytes"] < 32 * MIB:
             return pause(AgentName.RESOURCES, "resources", "Free memory or disk space, then retry the resource check.", resources=resources)
         resources.update(gpu=None, threads=min(2, resources["logical_cores"]), max_models=3, train_timeout_seconds=300)
+        correction = active(state)
+        if correction and correction["responsible_agent"] == AgentName.RESOURCES:
+            resources.update(threads=1, max_models=1, allow_optimization=False)
         return AgentResult(updates={"resources": resources})
 
     @staticmethod
@@ -156,6 +171,12 @@ class Agents:
         task = ProblemType(req["problem_type"])
         target = answer.target if answer and answer.target else req.get("target_column")
         identifier = (answer.dataset_id if answer else None) or req.get("dataset_id")
+        correction = active(state)
+        if correction and correction["responsible_agent"] == AgentName.DATASET:
+            if answer is None:
+                return pause(AgentName.DATASET, "dataset",
+                             "The dataset failed validation. Select a replacement CSV or request search.")
+            identifier = answer.dataset_id
         search_id = uuid5(NAMESPACE_URL, f"{state.run_id}:dataset-search")
         options = state.data.get("dataset_candidates")
         if answer and answer.candidate_id:
@@ -279,11 +300,25 @@ class Agents:
                        problem_type=ProblemType(state.data["requirements"]["problem_type"]),
                        preprocessing=Preprocessing.model_validate(state.data.get("preprocessing", {})),
                        acceptance=state.data["requirements"].get("acceptance", []),
-                       optimize=state.input.optimize, models=[item["name"] for item in state.data.get("models", [])],
-                       limits=Limits(threads=state.data["resources"]["threads"]))
+                       evaluation_policy=self.evaluation_policy,
+                       optimize=state.input.optimize and state.data["resources"].get("allow_optimization", True),
+                       models=[item["name"] for item in state.data.get("models", [])],
+                       limits=Limits(threads=state.data["resources"]["threads"],
+                                     seed=self.seed, max_models=state.data["resources"].get("max_models", 3),
+                                     timeout_seconds=state.data["resources"].get("train_timeout_seconds", 300)))
 
     async def data_engineering(self, state):
         planned = Preprocessing()
+        correction = active(state)
+        if correction and correction["responsible_agent"] == AgentName.ENGINEERING:
+            previous = correction["before"].get("preprocessing", {})
+            code = correction["issue"]["code"]
+            changes = {
+                "scaling": {"scaling": "none"}, "encoding": {"ordinal_categories": {}},
+                "missing_values": {"numeric_imputation": "constant", "categorical_imputation": "constant"},
+                "partition_leakage": {"drop_duplicates": True},
+            }
+            planned = Preprocessing.model_validate({**previous, **changes[code]})
         dataset = state.data["dataset"]
         record = self.app.state.datasets.record(UUID(dataset["id"])) if state.input.guided else {}
         if state.input.guided and dataset["target"] and state.answer and state.answer.target:
@@ -303,6 +338,8 @@ class Agents:
         write_json(folder / "preprocessing_plan.json", {"method": "Fit transformations independently in training folds.",
                                                        "options": planned.model_dump(mode="json")})
         summary = {key: profile.get(key) for key in ("rows", "column_count", "dtypes", "missing", "duplicates")}
+        if correction and correction["responsible_agent"] == AgentName.ENGINEERING:
+            return AgentResult(updates={"profile": summary, "preprocessing": planned.model_dump(mode="json")})
         if state.answer is None:
             return pause(AgentName.ENGINEERING, "preprocessing", "Review the data profile and confirm preprocessing, or supply supported overrides.",
                          [{"defaults": planned.model_dump(mode="json")}, *([{"target": name} for name in record.get("possible_targets", [])] if dataset["target"] else [])], profile=summary)
@@ -310,14 +347,35 @@ class Agents:
 
     async def model_selection(self, state):
         models = await self.call("CPU estimator registry", inspect, self.ml_request(state), "recommend", self.workspace, sync=True)
+        correction = active(state)
+        if correction and correction["responsible_agent"] == AgentName.SELECTION:
+            previous = {item["name"] for item in correction["before"].get("models", [])}
+            alternatives = [item for item in models if item["name"] not in previous]
+            if not alternatives:
+                request = self.ml_request(state)
+                for name in registry(request.problem_type):
+                    if name in previous:
+                        continue
+                    try:
+                        alternatives = await self.call("Validate alternative estimator", inspect,
+                            request.model_copy(update={"models": [name]}), "recommend", self.workspace, sync=True)
+                    except EngineError:
+                        continue
+                    break
+            if not alternatives:
+                raise EngineError("No different compatible estimator is available.")
+            models = alternatives
         return AgentResult(updates={"models": models})
 
     async def training(self, state):
-        if state.answer is None and not (state.input.guided and state.data.get("guided_training_approved")):
+        correction = active(state)
+        if correction is None and state.answer is None and not (state.input.guided and state.data.get("guided_training_approved")):
             return pause(AgentName.TRAINING, "training", "Confirm CPU training with the recommended candidates.",
                          [{"models": [row["name"] for row in state.data["models"]], "optimize": state.input.optimize}])
         manager = self.app.state.ml
         identifier = uuid5(NAMESPACE_URL, f"{state.run_id}:training:{state.retries}")
+        if correction:
+            identifier = uuid5(NAMESPACE_URL, f"{state.run_id}:training:{state.retries}:correction:{correction['iteration']}")
         folder = run_directory(self.workspace, identifier)
         if not (folder / "status.json").is_file():
             if self.app.state.llm.gate.locked() or self.app.state.dspm_jobs.active:
@@ -329,7 +387,13 @@ class Agents:
                 if status.status == "complete":
                     return AgentResult(updates={"training_id": str(identifier)})
                 if status.status not in {"running", "cancelling"}:
-                    raise EngineError(status.error or f"Training ended with status {status.status}.")
+                    message = status.error or f"Training ended with status {status.status}."
+                    validation = folder / "pipeline_validation.json"
+                    if validation.is_file() and read(validation).get("holdout_consumed"):
+                        state.data["correction_terminal"] = True
+                    elif status.status in {"failed", "timed_out"}:
+                        return AgentResult(updates={"training_failure": {"training_id": str(identifier), "error": message}})
+                    raise EngineError(message)
                 await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             try:
@@ -339,15 +403,56 @@ class Agents:
             raise
 
     async def evaluation(self, state):
+        if failure := state.data.get("training_failure"):
+            folder = run_directory(self.workspace, UUID(failure["training_id"]))
+            issue = diagnose_worker(folder, failure["error"])
+            if issue:
+                state.data["training_issue"] = issue
+                return AgentResult(issue=issue)
+            state.next_node = AgentName.TRAINING.value
+            state.data.pop("training_failure")
+            raise EngineError(failure["error"])
+        if issue := state.data.get("development_issue"):
+            return AgentResult(issue=issue)
         folder = run_directory(self.workspace, UUID(state.data["training_id"]))
-        evaluation = read(folder / "evaluation_report.json")
         selected = read(folder / "model_metadata.json")
+        assessment = folder / "pipeline_validation.json"
+        if assessment.is_file() and read(assessment).get("decision") != "approved":
+            raise EngineError("The training worker did not approve the frozen evaluation.")
+        correction = active(state)
+        frozen_evaluation = selected["evaluation"]
+        if correction and correction["responsible_agent"] == AgentName.EVALUATION:
+            evaluation = frozen_evaluation
+            write_json(self.folder(state, AgentName.EVALUATION) / "recovered_evaluation.json", evaluation)
+        else:
+            try:
+                evaluation = read(folder / "evaluation_report.json")
+            except (EngineError, json.JSONDecodeError):
+                evaluation = None
+            if evaluation != frozen_evaluation:
+                return AgentResult(issue={"code": "evaluation", "error": "Saved evaluation report differs from the approved worker metadata.",
+                                          "checks": {"expected": frozen_evaluation, "actual": evaluation}})
         return AgentResult(updates={"evaluation": evaluation, "selected_model": {"algorithm": selected["algorithm"],
                                   "supports_prediction": selected["supports_prediction"]}})
+
+    def prediction_schema(self, state, training_folder):
+        profile = read(training_folder / "dataset_profile.json")
+        return {column: dtype for column, dtype in profile["dtypes"].items() if column != state.data["dataset"]["target"]}
 
     async def development(self, state):
         from ..llm.code_validation import validate_code
         folder = self.folder(state, AgentName.DEVELOPMENT)
+        training_folder = run_directory(self.workspace, UUID(state.data["training_id"]))
+        metadata = read(training_folder / "model_metadata.json")
+        expected_schema = metadata["input_features"]
+        correction = active(state)
+        if correction and correction["issue"]["code"] == "prediction_schema":
+            schema = expected_schema
+        else:
+            schema = self.prediction_schema(state, training_folder)
+        if list(schema.items()) != list(expected_schema.items()):
+            return AgentResult(issue={"code": "prediction_schema", "error": "Generated prediction schema differs from the fitted model.",
+                                      "checks": {"expected": expected_schema, "actual": schema}})
         template = Environment(undefined=StrictUndefined).from_string('''"""Describe and retrieve the verified ADAML run results for this project."""
 def result_manifest():
     return {"run_id": {{ run_id }}, "algorithm": {{ algorithm }}, "evaluation_split": {{ split }}}
@@ -355,8 +460,16 @@ def result_manifest():
         code = template.render(run_id=repr(state.data["training_id"]), algorithm=repr(state.data["selected_model"]["algorithm"]),
                                split=repr(state.data["evaluation"]["split"]))
         validation = validate_code(code, "project_preview.py")
+        if current := self.execution.get():
+            attempt = folder / "executions" / current[2]
+            (attempt / "project_preview.py").write_text(code, encoding="utf-8")
+            write_json(attempt / "code_validation_report.json", validation)
         if validation["validation_status"] != "passed":
-            raise EngineError("Project preview did not pass static validation.")
+            write_json(folder / "failed_code_validation.json", validation)
+            missing = validation["missing_dependencies"]
+            code = "dependencies" if missing else "generated_code"
+            return AgentResult(issue={"code": code, "error": "Project preview did not pass static validation.",
+                                      "checks": validation})
         (folder / "project_preview.py").write_text(code, encoding="utf-8")
         (folder / "README.md").write_text("# Local project preview\n\nRun artifacts and evaluation remain in the local workspace.\n", encoding="utf-8")
         files = ["development/project_preview.py", "development/README.md"]
@@ -366,7 +479,7 @@ def result_manifest():
                          "selected_model": state.data["selected_model"], "training_run": state.data["training_id"],
                          "evaluation": state.data["evaluation"]["split"], "engine": "backend.app.ml_engine"}
         invocation = None
-        if state.input.customize_preview and state.input.use_llm and state.data["selected_model"]["supports_prediction"]:
+        if active(state) is None and state.input.customize_preview and state.input.use_llm and state.data["selected_model"]["supports_prediction"]:
             try:
                 response = await self.app.state.llm.request(Task.CODE, Generate(
                     prompt="Create a short documented predict_rows(model, rows) function using an already fitted tabular model. Return model.predict(rows).",
@@ -380,6 +493,7 @@ def result_manifest():
         manifests = {
             "project_specification": specification,
             "project_structure": {"files": files},
+            "prediction_schema": {"features": schema},
             "dependency_manifest": {"packages": ["pandas", "scikit-learn", "joblib"]},
             "generated_code_manifest": {"files": files, "llm_invocation": invocation, "executed": False},
             "code_validation_report": validation,
@@ -388,4 +502,5 @@ def result_manifest():
         for name, payload in manifests.items():
             write_json(folder / f"{name}.json", payload)
         return AgentResult(updates={"development": {"files": [*files, *(f"development/{name}.json" for name in manifests)],
-                                                       "validation": validation, "llm_invocation": invocation}})
+                                                       "validation": validation, "llm_invocation": invocation,
+                                                       "prediction_schema": schema}})

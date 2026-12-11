@@ -143,8 +143,11 @@ class RunManager:
             state = JobState.model_validate_json(
                 (run_directory(self.workspace, run_id) / "status.json").read_text(encoding="utf-8")
             )
-            if state.status == "running" and (self.active is None or self.active[0] != run_id):
-                return self._set(run_directory(self.workspace, run_id), run_id, "failed", "Backend restarted before training finished.")
+            if state.status in {"running", "cancelling"} and (self.active is None or self.active[0] != run_id):
+                directory = run_directory(self.workspace, run_id)
+                if (directory / "results.json").is_file():
+                    return self._set(directory, run_id, "complete")
+                return self._set(directory, run_id, "failed", "Backend restarted before training finished.")
             return state
 
     def cancel(self, run_id: UUID) -> JobState:

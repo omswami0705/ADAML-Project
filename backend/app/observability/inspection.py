@@ -12,7 +12,7 @@ from .store import public
 
 TRAINING = {"pipeline_validation.json", "pipeline_acceptance.json", "pipeline_split.json", "dataset_profile.json", "preprocessing_report.json", "feature_report.json", "training_report.json",
             "model_recommendations.json", "model_comparison.json", "evaluation_report.json", "visualizations.json",
-            "model_metadata.json", "results.json"}
+            "model_metadata.json", "results.json", "resource_measurements.json"}
 INSPECTABLE = {"input.json", "output.json", "execution.json", "execution_plan.json", "execution_statistics.json",
                "validation_report.json", "tool_calls.json", "candidate_evidence.json", "dataset_profile.json",
                "preprocessing_plan.json", "project_specification.json", "generated_code_manifest.json"}
@@ -102,7 +102,12 @@ def build_snapshot(manager, store, run_id, state):
     metrics = {}
     training_job = None
     if "training" in state.agents:
-        worker_id = uuid5(NAMESPACE_URL, f"{run_id}:training:{state.retries}")
+        training_id = state.data.get("training_id") or (state.data.get("training_failure") or {}).get("training_id")
+        history = state.data.get("correction_history", [])
+        namespace = f"{run_id}:training:{state.retries}"
+        if history:
+            namespace += f":correction:{history[-1]['iteration']}"
+        worker_id = UUID(training_id) if training_id else uuid5(NAMESPACE_URL, namespace)
         worker_folder = run_directory(manager.workspace, worker_id)
         training_job = read_evidence(worker_folder / "status.json")
     training_id = state.data.get("training_id")
@@ -119,7 +124,20 @@ def build_snapshot(manager, store, run_id, state):
                 evidence = {name: data for name in ("model_selection.json", "prompt.json", "validation_report.json", "inference_statistics.json", "output.json")
                             if (data := read_evidence(path / name)) is not None}
                 llm.append({"invocation_id": path.name, "evidence": evidence})
+    experiment_path = manager.workspace / "reports/epeof/final-study/comparative_experiment_results.json"
+    experiment = read_evidence(experiment_path)
+    summaries = []
+    if isinstance(experiment, list):
+        for system in ("a", "b", "c"):
+            attempts = [item for item in experiment if isinstance(item, dict) and item.get("system") == system]
+            if attempts:
+                summaries.append({"system": system.upper(), "total": len(attempts),
+                                  "completed": sum(item.get("status") == "completed" for item in attempts),
+                                  "controlled_total": sum(bool(item.get("fault")) for item in attempts),
+                                  "controlled_completed": sum(bool(item.get("fault")) and item.get("status") == "completed"
+                                                              for item in attempts)})
     return {
+        "experiments": summaries,
         "overview": {**manager.status(run_id), "prompt": public(state.input.prompt), "agent_count": len(sections)},
         "agents": sections, "communications": handoffs, "communication_graph": links, "data_flow": lineage,
         "artifacts": artifacts, "state": public(state.model_dump(mode="json")),

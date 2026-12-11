@@ -4,12 +4,13 @@ import json
 import os
 from importlib.metadata import version
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 from uuid import UUID, uuid4
 
 import joblib
 import numpy as np
 import pandas as pd
+import psutil
 from pydantic import BaseModel, JsonValue
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
@@ -20,7 +21,7 @@ from ..schemas.project import ProblemType
 from ..tracing.writer import Artifact, TraceEvent, TraceWriter
 from .config import AcceptanceFailure, EngineError, Preprocessing, Request
 from .data import CLASSIFICATION, clean_json, load_csv, profile, validate
-from .evaluation import classify, cluster_charts, regress
+from .evaluation import classify, cluster, cluster_charts, regress
 from .models import recommend, registry
 from .acceptance import acceptance_checks, check
 from .pipeline_assessment import criteria, split_evidence, transformed
@@ -58,12 +59,19 @@ def inspect(request: Request, action: str, workspace: Path):
         return profile(frame, info, request)
     if not validation.valid:
         raise EngineError(" ".join(validation.errors))
+    task = validation.detection.problem_type
     features = frame.drop(columns=[request.target] if request.target else [])
-    validate_columns(features, request.preprocessing)
     resources = snapshot(workspace)
     enforce(features, request, resources)
-    return recommend(validation.detection.problem_type, features, request, resources,
-                     "Target classes are imbalanced." in validation.warnings)
+    development, target, *_ = split(frame, task, request)
+    return recommend(task, development, request, resources, imbalanced(task, target))
+
+
+def imbalanced(task, target):
+    if task not in CLASSIFICATION:
+        return False
+    _, counts = np.unique(target, return_counts=True)
+    return counts.max() > 4 * counts.min()
 
 
 def split(frame, task, request):
@@ -75,7 +83,18 @@ def split(frame, task, request):
     if task == ProblemType.CLUSTERING:
         if request.preprocessing.remove_outliers:
             raise EngineError("Clustering supports outlier clipping. Row removal requires supervised training.")
-        return features, None, None, None, None, len(dataset)
+        validate_columns(features, request.preprocessing)
+        fingerprints = pd.util.hash_pandas_object(
+            features.drop(columns=request.preprocessing.drop_columns), index=False
+        ).to_numpy()
+        groups = np.unique(fingerprints)
+        if len(groups) < 12:
+            raise EngineError("Clustering requires enough distinct rows for independent evaluation.")
+        training, testing = train_test_split(
+            groups, test_size=max(3, int(np.ceil(.2 * len(groups)))),
+            random_state=request.limits.seed,
+        )
+        return features.iloc[np.isin(fingerprints, training)], None, features.iloc[np.isin(fingerprints, testing)], None, None, len(dataset)
     target = dataset[request.target]
     validate_columns(features, request.preprocessing)
     # Keep identical input rows in one partition, including when duplicates are retained.
@@ -163,7 +182,7 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
 
             enter(AgentName.SELECTION, {"task": task, "resources": resources, **features})
             recommendations = recommend(task, train, request, resources,
-                                        "Target classes are imbalanced." in validation.warnings)
+                                        imbalanced(task, y_train))
             write_json(output / "model_recommendations.json", recommendations)
             finish({"candidates": [item["name"] for item in recommendations]})
 
@@ -208,6 +227,19 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                         continue
                 winner = candidate
                 break
+            ranked = [candidate for candidate in ranked if candidate.report["status"] == "validated"]
+            for rank, candidate in enumerate(ranked, start=1):
+                candidate.report["rank"] = rank
+            for candidate in candidates:
+                report = candidate.report
+                report["eligible"] = report["status"] == "validated"
+                report["selected"] = candidate is winner
+                if report["eligible"]:
+                    report["selection_reason"] = ("Highest-ranked eligible pipeline" if report["selected"]
+                                                  else "Another eligible pipeline ranked higher")
+                else:
+                    report["rank"] = None
+                    report["selection_reason"] = report["failure"]
             write_json(output / "model_comparison.json", [candidate.report for candidate in candidates])
             if winner is None:
                 write_json(output / "pipeline_validation.json", {"decision": "rejected", "policy": policy,
@@ -216,7 +248,8 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                               agent="training", action="Review candidate failures in model_comparison.json."),
                     ]})
                 raise EngineError("No candidate produced a valid fitted model. See model_comparison.json.")
-            rationale = f"Highest pipeline suitability score among candidates that passed development checks and refit"
+            rationale = ("Best primary development metric" if request.evaluation_policy == "performance"
+                         else "Highest pipeline suitability score among candidates that passed development checks and refit")
             publish("model_selected", {"model": name, "rank": winner.report["rank"]}, decision=rationale)
             elapsed = monotonic() - started
             write_json(output / "training_report.json", {
@@ -230,22 +263,68 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             artifacts = output / "artifacts"
             artifacts.mkdir(exist_ok=True)
             checkpoint()
+            if encoder is not None:
+                pipeline.label_encoder_ = encoder
+            fitted_artifact = artifacts / ("best_model.joblib" if specification.predicts else "cluster_preprocessor.joblib")
+            temporary_model = fitted_artifact.with_suffix(".tmp")
+            prediction_probe_seconds = None
+            if specification.predicts:
+                try:
+                    joblib.dump(pipeline, temporary_model, compress=3)
+                    loaded = joblib.load(temporary_model)
+                    probe = train.iloc[:8]
+                    latency_start = perf_counter()
+                    expected = pipeline.predict(probe)
+                    prediction_probe_seconds = perf_counter() - latency_start
+                    if not np.array_equal(loaded.predict(probe), expected):
+                        raise EngineError("Saved model failed prediction consistency verification.")
+                except Exception as error:
+                    write_json(output / "pipeline_validation.json", {"decision": "rejected",
+                        "holdout_consumed": False, "checks": [
+                            check("serialization", "Reloaded predictions match", True, type(error).__name__,
+                                  False, agent="training"),
+                        ]})
+                    raise EngineError("Model serialization or reload verification failed.") from error
+            else:
+                joblib.dump(pipeline[:-1], temporary_model, compress=3)
+            memory = psutil.Process().memory_info()
+            write_json(output / "resource_measurements.json", {
+                "peak_working_set_bytes": getattr(memory, "peak_wset", None),
+                "rss_bytes": memory.rss, "prediction_probe_seconds": prediction_probe_seconds,
+                "prediction_rows_per_second": min(8, len(train)) / prediction_probe_seconds if prediction_probe_seconds else None,
+                "serialized_artifact_bytes": temporary_model.stat().st_size,
+                "prediction_probe_rows": min(8, len(train)) if specification.predicts else None,
+            })
+            write_json(output / "pipeline_validation.json", {
+                "decision": "final_evaluation_started", "policy": policy, "partitions": partitions,
+                "selected_pipeline": winner.report["pipeline_id"], "selected_preprocessing": winner.report["preprocessing"],
+                "holdout_consumed": True,
+            })
             if task in CLASSIFICATION:
-                predictions = pipeline.predict(test)
+                predictions = encoder.transform(pipeline.predict(test))
                 probabilities = pipeline.predict_proba(test) if hasattr(pipeline, "predict_proba") else None
                 metrics, charts = classify(y_test, predictions, probabilities, encoder.classes_)
                 expected, actual = encoder.inverse_transform(y_test), encoder.inverse_transform(predictions)
                 pd.DataFrame({"row": test.index, "actual": expected, "predicted": actual}).to_csv(artifacts / "predictions.csv", index=False)
-                pipeline.label_encoder_ = encoder
             elif task == ProblemType.REGRESSION:
                 predictions = pipeline.predict(test)
                 metrics, charts = regress(y_test, predictions)
                 pd.DataFrame({"row": test.index, "actual": y_test, "predicted": predictions}).to_csv(artifacts / "predictions.csv", index=False)
             else:
-                labels = winner.labels
-                metrics, charts = winner.report["validation"], cluster_charts(pipeline[:-1].transform(train), labels)
-                pd.DataFrame({"row": train.index, "cluster": labels}).to_csv(artifacts / "cluster_assignments.csv", index=False)
+                features_test = pipeline[:-1].transform(test)
+                if specification.predicts:
+                    labels = pipeline.predict(test)
+                    method = "frozen_model_prediction"
+                else:
+                    estimator = specification.create(request.limits.seed, request.cluster_count, winner.report["parameters"])
+                    labels = estimator.fit_predict(features_test)
+                    method = "independent_replication_with_frozen_preprocessor"
+                metrics = cluster(features_test, labels, request.limits.seed)
+                charts = cluster_charts(features_test, labels)
+                pd.DataFrame({"row": test.index, "cluster": labels}).to_csv(artifacts / "cluster_assignments.csv", index=False)
             evaluation = {"split": "holdout" if test is not None else "in_sample", "metrics": metrics}
+            if task == ProblemType.CLUSTERING:
+                evaluation["method"] = method
             write_json(output / "evaluation_report.json", evaluation)
             checks = [
                 check("target_exclusion", "Target excluded from inputs", True, request.target not in train.columns,
@@ -259,6 +338,7 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
             assessment = {
                 "policy": policy, "partitions": partitions, "selected_pipeline": winner.report["pipeline_id"],
                 "selection_reason": rationale, "selected_preprocessing": winner.report["preprocessing"],
+                "selected_parameters": winner.report["parameters"], "selected_rank": winner.report["rank"],
                 "suitability": winner.report["suitability"], "evaluation": evaluation, "checks": checks,
                 "holdout_consumed": test is not None,
             }
@@ -266,6 +346,14 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                 write_json(output / "pipeline_validation.json", {**assessment, "decision": "rejected"})
                 raise AcceptanceFailure("The final pipeline failed a required acceptance check. See pipeline_validation.json.")
 
+            charts["development_fold_comparison"] = [{
+                "model": item.report["model"], "validation": item.report["validation"].get("fold_scores", []),
+                "training": item.report["validation"].get("training_fold_scores", []),
+                "baseline": item.report["baseline_fold_scores"],
+            } for item in candidates if item.report["validation"].get("fold_scores")]
+            charts["optimization_trials"] = [{
+                "model": item.report["model"], "trials": item.report["trials"],
+            } for item in candidates if item.report["trials"]]
             charts["pipeline_suitability"] = {
                 "type": "bar", "x": [item.report["model"] for item in ranked],
                 "y": [item.report["suitability"]["score"] for item in ranked],
@@ -297,15 +385,7 @@ def run(request: Request, workspace: Path, run_id: UUID | None = None, checkpoin
                 "prediction_limitation": None if specification.predicts else "This algorithm only assigns clusters to fitted rows.",
             }
             write_json(output / "model_metadata.json", metadata)
-            if specification.predicts:
-                temporary_model = artifacts / "best_model.tmp"
-                joblib.dump(pipeline, temporary_model, compress=3)
-                loaded = joblib.load(temporary_model)
-                probe = train.iloc[:8]
-                if not np.array_equal(loaded.predict(probe), pipeline.predict(probe)):
-                    temporary_model.unlink()
-                    raise EngineError("Saved model failed prediction consistency verification.")
-                os.replace(temporary_model, artifacts / "best_model.joblib")
+            os.replace(temporary_model, fitted_artifact)
             checks.append(check("serialization", "Reloaded predictions match", True, specification.predicts,
                                 True if specification.predicts else None, agent="training"))
             write_json(output / "pipeline_validation.json", {**assessment, "decision": "approved"})

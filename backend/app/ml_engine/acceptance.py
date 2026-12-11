@@ -2,10 +2,12 @@
 import re
 from datetime import datetime, timezone
 
+from ..schemas.project import ProblemType
+
 
 def from_prompt(prompt):
     pattern = (r"\b(accuracy|balanced accuracy|macro f1|f1(?:[- ]score)?|minority(?:[- ]class)? recall|"
-               r"roc[- ]auc|mae|rmse|r²|r2|silhouette)\s*(?:of\s+)?"
+               r"roc[- ]auc|pr[- ]auc|mae|rmse|r²|r2|silhouette)\s*(?:of\s+)?"
                r"(at least|at most|>=|<=)\s*(\d+(?:\.\d+)?)(\s*%)?")
     constraints = []
     for found in re.finditer(pattern, prompt, re.I):
@@ -16,6 +18,26 @@ def from_prompt(prompt):
         constraints.append({"metric": metric, "operator": "min" if operator in ("at least", ">=") else "max",
                             "value": float(value) / (100 if percent else 1)})
     return constraints
+
+
+def requirement_policy(task, requirements):
+    """Describe task-specific metrics and assumptions before candidate training."""
+    task_metrics = {
+        ProblemType.BINARY: ("macro_f1", ["balanced_accuracy", "minority_recall", "roc_auc", "pr_auc_average_precision"]),
+        ProblemType.MULTICLASS: ("macro_f1", ["balanced_accuracy", "recall_macro", "roc_auc"]),
+        ProblemType.REGRESSION: ("rmse", ["mae", "r2"]),
+        ProblemType.CLUSTERING: ("silhouette", ["davies_bouldin", "calinski_harabasz", "cluster_sizes", "noise_percentage"]),
+    }
+    primary, secondary = task_metrics[task]
+    return {
+        "task": task, "problem_statement": requirements["problem_statement"],
+        "target": requirements["target_column"], "requested_features": requirements.get("expected_features", []),
+        "primary_metric": primary, "secondary_metrics": secondary, "thresholds": requirements["acceptance"],
+        "assumptions": requirements.get("assumptions", []) + ["Use the task's primary metric to compare development candidates."],
+        "validation_checks": ["target_exclusion", "partition_overlap", "finite_development_transforms", "final_holdout", "serialization"],
+        "explicit_requirements": requirements.get("explicit_requirements", []),
+        "preferred_metrics": requirements.get("preferred_metrics", []),
+    }
 
 
 def check(identifier, name, expected, actual, passed, *, agent="evaluation", action=None):

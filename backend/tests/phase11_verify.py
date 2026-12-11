@@ -75,7 +75,7 @@ def main():
                 (train if test is None else test).to_csv(project / "input.csv", index=False)
                 predictions = call("predict", "--csv", "input.csv")
                 source = workspace / "runs" / manifest["training_run_id"] / "artifacts"
-                if test is None:
+                if request.problem_type == "clustering":
                     expected = pd.read_csv(source / "cluster_assignments.csv")["cluster"].tolist()
                 else:
                     expected = pd.read_csv(source / "predictions.csv")["predicted"].tolist()

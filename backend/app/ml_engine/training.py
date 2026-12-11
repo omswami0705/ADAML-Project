@@ -1,6 +1,6 @@
 """Compare CPU candidates with fold-local preprocessing and optional seeded Optuna tuning."""
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, process_time
 
 import numpy as np
 import optuna
@@ -46,6 +46,8 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
             splitter = StratifiedKFold if classification else KFold
         cv = splitter(n_splits=folds, shuffle=True, random_state=limits.seed)
         splits = list(cv.split(frame, target, groups if len(first) < len(frame) else None))
+        if any(np.intersect1d(groups[train], groups[validation]).size for train, validation in splits):
+            raise EngineError("Development fold fitting would contain overlapping input groups.")
     else:
         folds, splits = None, []
         rng = np.random.default_rng(limits.seed)
@@ -67,6 +69,8 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
         spec = specs[name]
         initial = recommendation["parameters"]
         started = monotonic()
+        cpu_started = process_time()
+        optimization_seconds = None
         trials = []
         preprocessing = request.preprocessing
         if preprocessing.scaling == "auto":
@@ -83,7 +87,7 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
                 metrics = cluster(pipeline[:-1].transform(frame), labels, limits.seed)
                 return metrics[primary], metrics, pipeline, labels
 
-            scores = []
+            scores, training_scores = [], []
             for train, validation in splits:
                 checkpoint()
                 pipeline = build_pipeline(frame, preprocessing, task, spec.create(limits.seed, request.cluster_count, params), spec.scaling)
@@ -95,7 +99,14 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
                 score = (f1_score(target[validation], predictions, average="macro", zero_division=0)
                          if classification else root_mean_squared_error(target[validation], predictions))
                 scores.append(float(score))
-            return float(np.mean(scores)), {primary: float(np.mean(scores)), "fold_scores": scores, "folds": folds}, None, None
+                train_predictions = pipeline.predict(frame.iloc[train])
+                training_scores.append(float(f1_score(target[train], train_predictions, average="macro", zero_division=0)
+                                             if classification else root_mean_squared_error(target[train], train_predictions)))
+            validation_score = float(np.mean(scores))
+            training_score = float(np.mean(training_scores))
+            gap = training_score - validation_score if classification else validation_score - training_score
+            return validation_score, {primary: validation_score, "fold_scores": scores, "folds": folds,
+                                      "training_fold_scores": training_scores, "generalization_gap": gap}, None, None
 
         publish("candidate_started", {"model": name, "parameters": initial})
         best = None
@@ -109,7 +120,7 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
         except (ValueError, RuntimeError, TypeError, MemoryError) as error:
             failure = f"{type(error).__name__}: {error}" if isinstance(error, EngineError) else type(error).__name__
 
-        if best is None and request.preprocessing.scaling == "auto" and preprocessing.scaling != spec.scaling:
+        if best is None and request.evaluation_policy == "correction" and request.preprocessing.scaling == "auto" and preprocessing.scaling != spec.scaling:
             previous = preprocessing
             preprocessing = request.preprocessing
             correction = {"parent_pipeline_id": name, "issue": failure, "agent": "data_engineering", "iteration": 1,
@@ -153,7 +164,9 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
                     best, chosen = result, params
                 return value
 
+            optimization_started = monotonic()
             study.optimize(objective, n_trials=limits.trials, n_jobs=1)
+            optimization_seconds = monotonic() - optimization_started
             trials = [
                 {"number": trial.number, "status": trial.state.name, "score": trial.value,
                  "parameters": trial.params, "failure": trial.user_attrs.get("failure")}
@@ -188,7 +201,22 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
                 except (ValueError, RuntimeError, TypeError, MemoryError):
                     continue
             report["validation"]["resampling_adjusted_rand"] = stability
+        if valid and classification and request.evaluation_policy != "performance":
+            gap = report["validation"]["generalization_gap"]
+            # Require both a large train/validation gap and failure to meaningfully beat the development baseline.
+            severe = gap >= .40 and report["score"] < baseline + .02
+            report["checks"].append(check("severe_overfitting", "Avoid a large gap without baseline improvement",
+                                          {"gap_below": .40, "or_validation_at_least": baseline + .02},
+                                          {"gap": gap, "validation": report["score"]}, not severe))
+            if severe:
+                report.update(status="failed", failure="Severe overfitting on development folds.")
+                valid = False
         report["duration_seconds"] = monotonic() - started
+        report["resource_measurements"] = {
+            "elapsed_seconds": report["duration_seconds"], "cpu_seconds": process_time() - cpu_started,
+            "optimization_seconds": optimization_seconds, "trial_count": len(trials),
+            "process_peak_working_set_bytes_so_far": getattr(psutil.Process().memory_info(), "peak_wset", None),
+        }
         if valid:
             report["suitability"] = suitability(report, primary, baseline, limits.timeout_seconds)
         candidates.append(Candidate(report, best[2] if valid else None, best[3] if valid else None))
@@ -196,7 +224,10 @@ def compare(frame, target, task, request, recommendations, checkpoint, publish):
                                        "parameters": chosen, "failure": report["failure"]})
     ranked = sorted(
         (candidate for candidate in candidates if candidate.report["status"] == "validated"),
-        key=lambda candidate: -candidate.report["suitability"]["score"],
+        key=lambda candidate: (
+            candidate.report["score"] * (1 if primary == "rmse" else -1)
+            if request.evaluation_policy == "performance" else -candidate.report["suitability"]["score"]
+        ),
     )
     for index, candidate in enumerate(ranked, start=1):
         candidate.report["rank"] = index

@@ -4,7 +4,7 @@ from sklearn.decomposition import PCA
 from sklearn.metrics import (
     accuracy_score, average_precision_score, balanced_accuracy_score, calinski_harabasz_score, classification_report,
     confusion_matrix, davies_bouldin_score, f1_score, mean_absolute_error,
-    mean_absolute_percentage_error, mean_squared_error, precision_score, r2_score,
+    mean_absolute_percentage_error, mean_squared_error, precision_recall_curve, precision_score, r2_score,
     recall_score, roc_auc_score, roc_curve, silhouette_score,
 )
 
@@ -27,11 +27,18 @@ def classify(target, predicted, probabilities, labels):
     }
     if len(labels) == 2:
         minority = int(np.argmin(matrix.sum(axis=1)))
-        metrics["minority_recall"] = matrix[minority, minority] / matrix[minority].sum()
+        support = matrix[minority].sum()
+        metrics["minority_recall"] = matrix[minority, minority] / support if support else None
     curves = []
+    pr_curve = []
     if probabilities is not None and len(np.unique(target)) == len(labels):
         if len(labels) == 2:
-            metrics["pr_auc_average_precision"] = average_precision_score(target == minority, probabilities[:, minority])
+            is_minority = target == minority
+            score = probabilities[:, minority]
+            metrics["pr_auc_average_precision"] = average_precision_score(is_minority, score)
+            precision, recall, _ = precision_recall_curve(is_minority, score)
+            sampled = np.linspace(0, len(precision) - 1, min(200, len(precision)), dtype=int)
+            pr_curve.append({"name": labels[minority], "x": recall[sampled], "y": precision[sampled]})
         scores = probabilities[:, 1] if len(labels) == 2 else probabilities
         metrics["roc_auc"] = roc_auc_score(target, scores, multi_class="ovr", average="macro")
         for index in ([1] if len(labels) == 2 else indices[:12]):
@@ -41,7 +48,7 @@ def classify(target, predicted, probabilities, labels):
     charts = {
         "confusion_matrix": {"type": "heatmap", "x": labels, "y": labels, "z": matrix},
         "class_distribution": {"type": "bar", "x": labels, "y": matrix.sum(axis=1)},
-        "roc": curves,
+        "roc": curves, "precision_recall": pr_curve,
     }
     return clean_json(metrics), clean_json(charts)
 

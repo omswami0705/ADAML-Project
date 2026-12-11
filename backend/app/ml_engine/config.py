@@ -50,7 +50,7 @@ class Preprocessing(BaseModel):
 
 class MetricConstraint(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    metric: Literal["accuracy", "balanced_accuracy", "f1_macro", "minority_recall", "roc_auc", "mae", "rmse", "r2", "silhouette"]
+    metric: Literal["accuracy", "balanced_accuracy", "f1_macro", "minority_recall", "roc_auc", "pr_auc_average_precision", "mae", "rmse", "r2", "silhouette"]
     operator: Literal["min", "max"]
     value: float
 
@@ -63,6 +63,7 @@ class Request(BaseModel):
     models: list[str] = Field(default_factory=list, max_length=8)
     cluster_count: int = Field(3, ge=2, le=30)
     optimize: bool = False
+    evaluation_policy: Literal["performance", "validation", "correction"] = "correction"
     preprocessing: Preprocessing = Field(default_factory=Preprocessing)
     limits: Limits = Field(default_factory=Limits)
     acceptance: list[MetricConstraint] = Field(default_factory=list, max_length=12)

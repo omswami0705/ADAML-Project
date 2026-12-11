@@ -13,7 +13,7 @@ def criteria(task, request, metric):
     return {"version": 1, "task": task, "target": request.target, "primary_metric": metric,
             "direction": "minimize" if metric == "rmse" else "maximize",
             "constraints": [constraint.model_dump() for constraint in request.acceptance], "comparison": "development folds; final holdout excluded",
-            "seed": request.limits.seed, "budget": request.limits.model_dump(), "weights": WEIGHTS}
+            "seed": request.limits.seed, "selection_policy": request.evaluation_policy, "budget": request.limits.model_dump(), "weights": WEIGHTS}
 
 
 def fingerprints(frame, dropped):

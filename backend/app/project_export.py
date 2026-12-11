@@ -3,6 +3,7 @@ import ast
 from hashlib import sha256
 from html import escape
 from importlib.metadata import version
+from math import isclose
 import json
 import subprocess
 import sys
@@ -42,6 +43,16 @@ def managed(root, path):
     if path.resolve() != path or not path.is_relative_to(root):
         raise ValueError("Unsafe export location.")
     return path
+
+
+def matching_metrics(observed, expected):
+    """Permit floating point rounding while preserving expected metric keys and values."""
+    if isinstance(observed, dict) and isinstance(expected, dict):
+        return expected.keys() <= observed.keys() and all(matching_metrics(observed[key], value)
+                                                          for key, value in expected.items())
+    if isinstance(observed, (int, float)) and isinstance(expected, (int, float)):
+        return isclose(observed, expected, rel_tol=1e-7, abs_tol=1e-9)
+    return observed == expected
 
 
 def create_export(workspace, state, request, options, record, trace=None):
@@ -103,6 +114,9 @@ def create_export(workspace, state, request, options, record, trace=None):
         if options.include_dataset:
             copy(csv, "data/raw/dataset.csv")
         model = json.loads(managed(root, source / "model_metadata.json").read_text(encoding="utf-8"))
+        generated_schema = (state.data.get("development") or {}).get("prediction_schema")
+        if generated_schema is not None and list(generated_schema.items()) != list(model["input_features"].items()):
+            raise ValueError("Verified prediction schema differs from the fitted model.")
         model["training_run_id"] = state.data["training_id"]
         model["preprocessing"] = config["preprocessing"]
         model["sha256"] = None
@@ -110,14 +124,22 @@ def create_export(workspace, state, request, options, record, trace=None):
         if options.include_model and model["supports_prediction"]:
             copy(fitted, "models/best_model.joblib")
             model["sha256"] = digest(package / "models/best_model.joblib")
+        preprocessor = managed(root, source / "artifacts" / "cluster_preprocessor.joblib")
+        if options.include_model and not model["supports_prediction"] and preprocessor.is_file():
+            copy(preprocessor, "models/cluster_preprocessor.joblib")
+            model["cluster_preprocessor_sha256"] = digest(package / "models/cluster_preprocessor.joblib")
         put("models/model_metadata.json", model)
         if options.include_reports:
             for name in ("evaluation_report.json", "model_comparison.json", "preprocessing_report.json", "feature_report.json", "visualizations.json", "training_report.json"):
-                copy(managed(root, source / name), "reports/" + name)
+                if name == "evaluation_report.json":
+                    put("reports/" + name, model["evaluation"])
+                else:
+                    copy(managed(root, source / name), "reports/" + name)
             (package / "reports/evaluation_report.html").write_text(
                 "<!doctype html><meta charset=utf-8><title>Evaluation</title><h1>Recorded evaluation</h1><pre>"
                 + escape(json.dumps(model["evaluation"], indent=2)) + "</pre>", encoding="utf-8")
-            for name in ("pipeline_validation.json", "pipeline_acceptance.json", "pipeline_split.json"):
+            put("reports/correction_history.json", state.data.get("correction_history", []))
+            for name in ("pipeline_validation.json", "pipeline_acceptance.json", "pipeline_split.json", "resource_measurements.json"):
                 report = managed(root, source / name)
                 if report.is_file():
                     copy(report, "reports/" + name)
@@ -164,12 +186,14 @@ def create_export(workspace, state, request, options, record, trace=None):
         if execute("evaluate") != model["evaluation"]:
             raise ValueError("Standalone evaluation differed from the recorded report.")
         verification = {"evaluation": "passed", "prediction": "not_applicable"}
-        if model["sha256"]:
-            import joblib
+        holdout = None
+        if model["sha256"] or model.get("cluster_preprocessor_sha256"):
             if request.problem_type is None:
                 raise ValueError("Export verification requires a recorded task.")
             frame, _ = load_csv(csv, request.limits)
-            development, *_ = split(frame, request.problem_type, request)
+            development, _, holdout, _, _, _ = split(frame, request.problem_type, request)
+        if model["sha256"]:
+            import joblib
             probe = Path(temporary) / "probe.csv"
             development.iloc[:5].to_csv(probe, index=False)
             fitted_model = joblib.load(fitted)
@@ -183,6 +207,22 @@ def create_export(workspace, state, request, options, record, trace=None):
             if not matched:
                 raise ValueError("Standalone predictions differed from the fitted pipeline.")
             verification.update(prediction="passed", probe_rows=len(expected))
+        if holdout is not None and split_report.is_file() and model["evaluation"]["split"] == "holdout":
+            holdout_path = Path(temporary) / "holdout.csv"
+            frame.loc[holdout.index].to_csv(holdout_path, index=False)
+            verified_metrics = execute("evaluate", "--csv", str(holdout_path))
+            expected_metrics = model["evaluation"]["metrics"]
+            if not matching_metrics(verified_metrics, expected_metrics):
+                raise ValueError("Standalone metrics differed from the frozen evaluation.")
+            verification.update(recomputed_evaluation="passed", holdout_rows=len(holdout))
+        receipt = "reports/standalone_verification.json"
+        if options.include_reports:
+            put(receipt, verification)
+            receipt_file = package / receipt
+            files.append({"id": len(files), "path": receipt, "bytes": receipt_file.stat().st_size,
+                          "sha256": digest(receipt_file)})
+            with ZipFile(archive, "a", compression=ZIP_DEFLATED, compresslevel=3) as zipped:
+                zipped.write(receipt_file, "generated_project/" + receipt)
         manifest["standalone_verification"] = verification
         manifest.update(zip_bytes=archive.stat().st_size, zip_sha256=digest(archive))
         (work / "export_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

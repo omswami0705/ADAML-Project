@@ -21,6 +21,7 @@ from ..ml_engine.engine import write_json
 from ..ml_engine.jobs import run_directory
 from ..observability.store import public
 from ..tracing.writer import TraceEvent, TraceWriter
+from .correction import active, plan
 from .state import Answer, GraphState, Run
 
 ORDER = tuple(REGISTRY)
@@ -30,7 +31,7 @@ READS = {
     "data_engineering": ("dataset", "requirements", "resources"),
     "model_selection": ("dataset", "requirements", "resources", "preprocessing"),
     "training": ("models", "dataset", "requirements", "resources", "preprocessing"),
-    "evaluation": ("training_id",), "development": ("requirements", "dataset", "preprocessing", "selected_model", "training_id", "evaluation"),
+    "evaluation": ("training_id", "training_failure"), "development": ("requirements", "dataset", "preprocessing", "selected_model", "training_id", "evaluation"),
 }
 
 
@@ -59,6 +60,12 @@ class WorkflowManager:
             targets = ["human", "recovery", END]
             if index + 1 < len(ORDER):
                 targets.append(ORDER[index + 1].value)
+            if agent == AgentName.RESOURCES:
+                targets.append(AgentName.SELECTION.value)
+            if agent == AgentName.DEVELOPMENT:
+                targets.append(AgentName.EVALUATION.value)
+            if agent == AgentName.EVALUATION:
+                targets = ["human", "recovery", END, *(member.value for member in ORDER)]
             graph.add_conditional_edges(agent.value, self.route, targets)
         graph.add_node("human", self.human)
         graph.add_node("recovery", self.recovery)
@@ -76,7 +83,7 @@ class WorkflowManager:
         if phase["pending"]:
             return "human"
         if phase["status"] == "failed":
-            return "recovery" if phase["retries"] < 2 else END
+            return "recovery" if phase["retries"] < 2 and not phase["data"].get("correction_terminal") else END
         if phase["status"] in {"completed", "cancelled"}:
             return END
         return phase["next_node"]
@@ -131,20 +138,42 @@ class WorkflowManager:
                         result = await getattr(self.agents, agent.value)(state)
                 finally:
                     self.agents.execution.reset(instrument)
+                issue = result.issue
+                development_issue = agent == AgentName.DEVELOPMENT and issue is not None
+                if development_issue:
+                    state.data["development_issue"] = issue
+                    state.next_node = AgentName.EVALUATION.value
+                    issue = None
+                if issue:
+                    correction = (plan(state, issue, execution_id)
+                                  if self.agents.evaluation_policy == "correction" else None)
+                    if correction is None:
+                        state.data["correction_terminal"] = True
+                        raise EngineError(f"Pipeline not validated. Correction cannot continue: {issue['error']}")
+                    state.data["_observability_sources"] = owners = state.data.get("_observability_sources", {})
+                    self.emit(state, "correction.routed", agent, execution_id=execution_id,
+                              responsible_agent=state.next_node, iteration=correction["iteration"], issue=issue)
                 state.data.update(result.updates)
                 state.pending = result.interaction
                 state.answer = None
-                if state.pending:
+                if development_issue:
+                    status = "validation_failed"
+                elif issue:
+                    status = "diagnosed"
+                elif state.pending:
                     state.status = "waiting_for_user"
                     status = "waiting_for_user"
                 else:
-                    if missing := set(outputs) - set(result.updates):
+                    expected = () if agent == AgentName.TRAINING and "training_failure" in result.updates else outputs
+                    if missing := set(expected) - set(result.updates):
                         raise EngineError("Agent did not return expected outputs: " + ", ".join(sorted(missing)))
                     index = ORDER.index(agent)
                     if index == len(ORDER) - 1:
                         state.status = "completed"
                     else:
                         state.next_node = ORDER[index + 1].value
+                        if agent == AgentName.RESOURCES and active(state):
+                            state.next_node = AgentName.SELECTION.value
                     status = "completed"
                 output = sanitize(result.model_dump(mode="json"))
                 write_json(folder / "output.json", output)
@@ -160,6 +189,14 @@ class WorkflowManager:
                 state.status = "failed"
                 state.error = sanitize(str(error)) if isinstance(error, (EngineError, DatasetError, HTTPException)) else type(error).__name__
                 status = "failed"
+            correction = active(state)
+            if correction and status != "diagnosed":
+                correction["executions"].append({"agent": agent.value, "execution_id": execution_id,
+                                                "status": status, "outputs": result.updates if status == "completed" else {}})
+                if state.status == "completed":
+                    correction["status"] = "resolved"
+                elif state.status == "failed":
+                    correction["status"] = "failed"
             duration = monotonic() - started
             actual_tools = list(tools) if status == "completed" else []
             if agent == AgentName.REQUIREMENTS and not state.data.get("requirements", {}).get("invocation_id"):
@@ -176,8 +213,9 @@ class WorkflowManager:
             write_json(execution / "validation_report.json", {"status": status, "error": state.error})
             write_json(execution / "tool_calls.json", {"credited_services": actual_tools})
             self.emit(state, "agent.finished", agent, **detail)
-            changes = {key: {"before": public(before.get(key)), "after": public(value)}
-                       for key, value in state.data.items() if key != "_observability_sources" and before.get(key) != value}
+            changes = {key: {"before": public(before.get(key)), "after": public(state.data.get(key))}
+                       for key in sorted(before.keys() | state.data.keys())
+                       if key != "_observability_sources" and before.get(key) != state.data.get(key)}
             if previous_status != state.status:
                 changes["workflow_status"] = {"before": previous_status, "after": state.status}
             if changes:
@@ -286,7 +324,7 @@ class WorkflowManager:
 
     async def retry(self, identifier):
         state = await self.state(identifier)
-        if state.status != "failed" or state.retries >= 2 or self.status(identifier)["status"] != "failed":
+        if state.status != "failed" or state.retries >= 2 or state.data.get("correction_terminal") or self.status(identifier)["status"] != "failed":
             raise WorkflowError("This workflow has no retryable stage.")
         if state.next_node == "training":
             attempt = uuid5(NAMESPACE_URL, f"{state.run_id}:training:{state.retries}")
